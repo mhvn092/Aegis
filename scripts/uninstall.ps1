@@ -15,12 +15,26 @@ Write-Host "Uninstalling Project AEGIS..."
 if (Test-Path $AegisExe) {
     & $AegisExe cleanup-unsealed
 }
-foreach ($svcName in @("AegisSentinel", "AegisCore", "WinDivert")) {
+foreach ($svcName in @("AegisSentinel", "AegisCore")) {
+    sc.exe sdset $svcName "D:(A;;GA;;;SY)(A;;GA;;;BA)" | Out-Null
+    sc.exe failureflag $svcName 0 | Out-Null
+    sc.exe config $svcName start= disabled | Out-Null
     sc.exe stop $svcName | Out-Null
+}
+sc.exe stop WinDivert | Out-Null
+
+$deadline = (Get-Date).AddSeconds(8)
+while ((Get-Date) -lt $deadline) {
+    $alive = Get-Process AegisCore, AegisSentinel -ErrorAction SilentlyContinue
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 300
+}
+Get-Process AegisCore, AegisSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+foreach ($svcName in @("AegisSentinel", "AegisCore", "WinDivert")) {
     sc.exe delete $svcName | Out-Null
 }
 
-# Run cleanup via aegis-rescue if available or remove directories
 Remove-Item "C:\Program Files\Aegis" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "C:\ProgramData\Aegis" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Uninstall complete."

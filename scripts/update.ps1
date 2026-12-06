@@ -16,21 +16,35 @@ if (Test-Path $AegisExe) {
     }
 }
 
-Write-Host "[1/4] Unlocking service DACLs and stopping AEGIS services..."
-sc.exe sdset AegisSentinel "D:(A;;GA;;;SY)(A;;GA;;;BA)" | Out-Null
-sc.exe sdset AegisCore "D:(A;;GA;;;SY)(A;;GA;;;BA)" | Out-Null
+Write-Host "[1/4] Disabling auto-restart and stopping AEGIS services..."
+foreach ($svcName in @("AegisSentinel", "AegisCore")) {
+    sc.exe sdset $svcName "D:(A;;GA;;;SY)(A;;GA;;;BA)" | Out-Null
+    sc.exe failureflag $svcName 0 | Out-Null
+    sc.exe config $svcName start= disabled | Out-Null
+}
+sc.exe stop AegisSentinel | Out-Null
+sc.exe stop AegisCore | Out-Null
+sc.exe stop WinDivert | Out-Null
 
-Stop-Service AegisCore -Force -ErrorAction SilentlyContinue
-Stop-Service AegisSentinel -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 1
+$deadline = (Get-Date).AddSeconds(8)
+while ((Get-Date) -lt $deadline) {
+    $alive = Get-Process AegisCore, AegisSentinel -ErrorAction SilentlyContinue
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 300
+}
 Get-Process AegisCore, AegisSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
+Start-Sleep -Milliseconds 400
 
 Write-Host "[2/4] Updating binaries in $InstallBin..."
 Remove-Item (Join-Path $InstallBin "AegisCore.exe.repair.tmp") -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $DistDir "*") $InstallBin -Force
 
-Write-Host "[3/4] Starting AegisSentinel and AegisCore..."
+Write-Host "[3/4] Restoring auto-start/recovery and starting services..."
+foreach ($svcName in @("AegisSentinel", "AegisCore")) {
+    sc.exe config $svcName start= auto | Out-Null
+    sc.exe failure $svcName reset= 86400 actions= restart/0/restart/1000/restart/5000 | Out-Null
+    sc.exe failureflag $svcName 1 | Out-Null
+}
 Start-Service AegisSentinel
 Start-Sleep -Seconds 1
 Start-Service AegisCore
