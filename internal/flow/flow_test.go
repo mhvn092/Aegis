@@ -1,0 +1,252 @@
+package flow
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"testing"
+	"time"
+
+	"aegis/internal/classify"
+	"aegis/internal/lists"
+	"aegis/internal/proto"
+)
+
+func buildIPv4TCPPacket(srcIP, dstIP string, srcPort, dstPort uint16, seq, ack uint32, payload []byte) []byte {
+	s4 := netip.MustParseAddr(srcIP).As4()
+	d4 := netip.MustParseAddr(dstIP).As4()
+	totalLen := 40 + len(payload)
+	pkt := make([]byte, totalLen)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	pkt[8] = 64
+	pkt[9] = proto.ProtoTCP
+	copy(pkt[12:16], s4[:])
+	copy(pkt[16:20], d4[:])
+
+	l4 := pkt[20:]
+	binary.BigEndian.PutUint16(l4[0:2], srcPort)
+	binary.BigEndian.PutUint16(l4[2:4], dstPort)
+	binary.BigEndian.PutUint32(l4[4:8], seq)
+	binary.BigEndian.PutUint32(l4[8:12], ack)
+	l4[12] = 0x50
+	l4[13] = 0x18
+	copy(l4[20:], payload)
+	return pkt
+}
+
+func buildTestTLSClientHello(sni string, pad int) []byte {
+	var exts []byte
+	if pad > 0 {
+		exts = append(exts, 0x00, 0x15)
+		exts = binary.BigEndian.AppendUint16(exts, uint16(pad))
+		exts = append(exts, make([]byte, pad)...)
+	}
+	nb := []byte(sni)
+	exts = append(exts, 0x00, 0x00)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(5+len(nb)))
+	exts = binary.BigEndian.AppendUint16(exts, uint16(3+len(nb)))
+	exts = append(exts, 0x00)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(nb)))
+	exts = append(exts, nb...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	var hs []byte
+	hs = append(hs, 0x01, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+	hs = append(hs, body...)
+
+	var rec []byte
+	rec = append(rec, 0x16, 0x03, 0x01)
+	rec = binary.BigEndian.AppendUint16(rec, uint16(len(hs)))
+	rec = append(rec, hs...)
+	return rec
+}
+
+func TestOneByteFragmentationAndOutOfOrder(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Blocked domain split into 1-byte segments sent out-of-order
+	hello := buildTestTLSClientHello("www.reddit.com", 50)
+	var heldCount int
+	var gotBlock bool
+
+	// Send byte 0 first, then out-of-order 1-byte segments (2 before 1, 4 before 3, etc.)
+	order := []int{0, 2, 1, 4, 3}
+	for i := 5; i < len(hello); i++ {
+		order = append(order, i)
+	}
+
+	for _, idx := range order {
+		pkt := buildIPv4TCPPacket("10.0.0.2", "151.101.1.140", 51000, 443, uint32(1000+idx), 1, hello[idx:idx+1])
+		dec := eng.InspectPacket(pkt, false, now)
+		if dec.Action == ActionHold {
+			heldCount++
+		} else if dec.Action == ActionBlockRST {
+			gotBlock = true
+			if dec.Verdict != lists.VerdictBlockPlatform {
+				t.Fatalf("expected BLOCK_PLATFORM, got %v", dec.Verdict)
+			}
+			break
+		}
+	}
+	if !gotBlock || heldCount == 0 {
+		t.Fatalf("expected fragmented reddit.com to hold then block: gotBlock=%v heldCount=%d", gotBlock, heldCount)
+	}
+}
+
+func TestYouTubeTwoSegmentPQAndObserveMode(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	hello := buildTestTLSClientHello("www.youtube.com", 1800)
+	mid := len(hello) / 2
+
+	p1 := buildIPv4TCPPacket("10.0.0.2", "142.250.1.1", 52000, 443, 100, 1, hello[:mid])
+	d1 := eng.InspectPacket(p1, false, now)
+	if d1.Action != ActionHold {
+		t.Fatalf("expected ActionHold for 1st PQ segment, got %v", d1.Action)
+	}
+
+	p2 := buildIPv4TCPPacket("10.0.0.2", "142.250.1.1", 52000, 443, uint32(100+mid), 1, hello[mid:])
+	d2 := eng.InspectPacket(p2, false, now)
+	if d2.Action != ActionPass || d2.Verdict != lists.VerdictAllowProtected || len(d2.HeldPackets) != 2 {
+		t.Fatalf("expected YouTube PQ pass with 2 released packets, got %+v", d2)
+	}
+}
+
+func TestSOCKS5FakeIPChainedToInnerTLS(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Non-pipelined 3-flight SOCKS5: greeting -> FakeIP CONNECT -> inner TLS x.com
+	g := []byte{0x05, 0x01, 0x00}
+	p0 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54000, 10809, 1, 1, g)
+	d0 := eng.InspectPacket(p0, true, now)
+	if d0.Action != ActionPass || len(d0.HeldPackets) != 1 {
+		t.Fatalf("expected SOCKS5 greeting to release immediately, got %+v", d0)
+	}
+
+	req := []byte{0x05, 0x01, 0x00, 0x01, 198, 18, 0, 5, 0x01, 0xBB}
+	p1 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54000, 10809, uint32(1+len(g)), 1, req)
+	d1 := eng.InspectPacket(p1, true, now)
+	if d1.Action != ActionPass || len(d1.HeldPackets) != 1 {
+		t.Fatalf("expected SOCKS5 FakeIP CONNECT to release immediately, got %+v", d1)
+	}
+
+	tlsHello := buildTestTLSClientHello("x.com", 20)
+	p2 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54000, 10809, uint32(1+len(g)+len(req)), 1, tlsHello)
+	d2 := eng.InspectPacket(p2, true, now)
+	if d2.Action != ActionBlockRST || d2.Domain != "x.com" {
+		t.Fatalf("expected ActionBlockRST for x.com inside SOCKS5 FakeIP tunnel, got %+v", d2)
+	}
+}
+
+func TestHTTPConnectInteractiveAndDomainFronting(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Flight 1: CONNECT www.youtube.com:443 -> must release immediately
+	conn := []byte("CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n")
+	p1 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54100, 10809, 100, 1, conn)
+	d1 := eng.InspectPacket(p1, true, now)
+	if d1.Action != ActionPass || len(d1.HeldPackets) != 1 {
+		t.Fatalf("expected HTTP CONNECT to release immediately without deadlock, got %+v", d1)
+	}
+
+	// Flight 2: inner TLS YouTube -> allowed
+	yt := buildTestTLSClientHello("www.youtube.com", 20)
+	p2 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54100, 10809, uint32(100+len(conn)), 1, yt)
+	d2 := eng.InspectPacket(p2, true, now)
+	if d2.Action != ActionPass || d2.Verdict != lists.VerdictAllowProtected {
+		t.Fatalf("expected inner YouTube TLS to pass, got %+v", d2)
+	}
+
+	// Domain-fronting via clean CONNECT google.com + inner pornhub.com -> blocked
+	connG := []byte("CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
+	q1 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54101, 10809, 100, 1, connG)
+	if dq1 := eng.InspectPacket(q1, true, now); dq1.Action != ActionPass {
+		t.Fatalf("expected CONNECT google.com release, got %+v", dq1)
+	}
+	evil := buildTestTLSClientHello("pornhub.com", 20)
+	q2 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 54101, 10809, uint32(100+len(connG)), 1, evil)
+	if dq2 := eng.InspectPacket(q2, true, now); dq2.Action != ActionBlockRST {
+		t.Fatalf("expected domain-fronted pornhub.com to block, got %+v", dq2)
+	}
+}
+
+func TestLowTTLGarbageDecoyDoesNotPoisonYouTube(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Low-TTL garbage decoy packet (TTL=3) sent by zapret/GoodbyeDPI before real YouTube TLS
+	garbage := buildIPv4TCPPacket("10.0.0.2", "142.250.1.1", 55001, 443, 1000, 1, []byte{0x16, 0x03, 0x01, 0x00, 0x05, 0xFF, 0xFF})
+	garbage[8] = 3 // TTL=3
+	dg := eng.InspectPacket(garbage, false, now)
+	if dg.Action != ActionPass {
+		t.Fatalf("low-TTL non-blocked decoy should pass without poisoning stream, got %+v", dg)
+	}
+
+	yt := buildTestTLSClientHello("www.youtube.com", 20)
+	pReal := buildIPv4TCPPacket("10.0.0.2", "142.250.1.1", 55001, 443, 1000, 1, yt)
+	dr := eng.InspectPacket(pReal, false, now)
+	if dr.Action != ActionPass || dr.Verdict != lists.VerdictAllowProtected {
+		t.Fatalf("real YouTube ClientHello after low-TTL decoy must pass, got %+v", dr)
+	}
+}
+
+func TestGoogleDNSPassesUnmodifiedForFakeIP(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	// Build minimal UDP DNS query for www.google.com A
+	var dns []byte
+	dns = binary.BigEndian.AppendUint16(dns, 0x1122)
+	dns = binary.BigEndian.AppendUint16(dns, 0x0100)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+	dns = append(dns, make([]byte, 6)...)
+	dns = append(dns, 3, 'w', 'w', 'w', 6, 'g', 'o', 'o', 'g', 'l', 'e', 3, 'c', 'o', 'm', 0)
+	dns = binary.BigEndian.AppendUint16(dns, proto.DNSTypeA)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+
+	s4 := netip.MustParseAddr("10.0.0.2").As4()
+	d4 := netip.MustParseAddr("198.18.0.2").As4()
+	pkt := make([]byte, 28+len(dns))
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	pkt[8] = 64
+	pkt[9] = proto.ProtoUDP
+	copy(pkt[12:16], s4[:])
+	copy(pkt[16:20], d4[:])
+	binary.BigEndian.PutUint16(pkt[20:22], 53000)
+	binary.BigEndian.PutUint16(pkt[22:24], 53)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(dns)))
+	copy(pkt[28:], dns)
+
+	dec := eng.InspectPacket(pkt, false, time.Now())
+	if dec.Action != ActionPass || len(dec.ReplyPacket) != 0 {
+		t.Fatalf("www.google.com DNS query must pass unmodified to FakeIP DNS, got %+v", dec)
+	}
+}
+
+func TestDecoyConflictingPacketBlockedIfAdult(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Real segment starts with YouTube, overlapping decoy tries pornhub.com
+	yt := buildTestTLSClientHello("www.youtube.com", 20)
+	evil := buildTestTLSClientHello("pornhub.com", 20)
+
+	p1 := buildIPv4TCPPacket("10.0.0.2", "1.1.1.1", 55000, 443, 1000, 1, yt[:10])
+	eng.InspectPacket(p1, false, now)
+
+	// Overlapping conflicting segment containing full evil ClientHello
+	pDecoy := buildIPv4TCPPacket("10.0.0.2", "1.1.1.1", 55000, 443, 1000, 1, evil)
+	d := eng.InspectPacket(pDecoy, false, now)
+	if d.Action != ActionBlockRST {
+		t.Fatalf("expected conflicting evil decoy to block flow, got %v", d.Action)
+	}
+}

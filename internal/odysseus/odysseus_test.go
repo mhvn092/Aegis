@@ -1,0 +1,149 @@
+package odysseus
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"aegis/internal/store"
+)
+
+type fakeClock struct {
+	monoNs   uint64
+	wallUTC  time.Time
+	netUTC   time.Time
+	netValid bool
+}
+
+func (f *fakeClock) MonoNs() uint64     { return f.monoNs }
+func (f *fakeClock) WallUTC() time.Time { return f.wallUTC }
+func (f *fakeClock) FetchNetTime(ctx context.Context) (time.Time, bool) {
+	return f.netUTC, f.netValid
+}
+
+func TestClockJumpGivesZeroCreditAndNetTimeWorks(t *testing.T) {
+	mb := store.NewMemoryBackend()
+	stMgr := store.NewManager(mb, []byte("seed"))
+	fc := &fakeClock{
+		monoNs:   1_000_000_000,
+		wallUTC:  time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC),
+		netUTC:   time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC),
+		netValid: true,
+	}
+
+	om := NewManager(stMgr, fc)
+	_ = om.Enforce()
+	_ = om.ArmNow()
+	om.Tick(context.Background())
+
+	if err := om.RequestUnseal(); err != nil {
+		t.Fatalf("RequestUnseal failed: %v", err)
+	}
+
+	// Jump Windows wall clock forward by 100 hours -> must give ZERO credit!
+	fc.wallUTC = fc.wallUTC.Add(100 * time.Hour)
+	om.Tick(context.Background())
+	if st := om.State(); st.CooldownElapsedNs != 0 || st.UnsealState != store.UnsealCooldown {
+		t.Fatalf("wall clock jump must give zero credit, got %+v", st)
+	}
+
+	// Advance monotonic clock by 24 hours -> credits 24 hours
+	fc.monoNs += uint64(24 * time.Hour)
+	om.Tick(context.Background())
+	if st := om.State(); st.CooldownElapsedNs != int64(24*time.Hour) {
+		t.Fatalf("expected 24h monotonic credit, got %v", time.Duration(st.CooldownElapsedNs))
+	}
+
+	// Simulate reboot without network time -> zero offline credit
+	fc.netValid = false
+	om2 := NewManager(stMgr, fc)
+	om2.ReconcileAtBoot(context.Background())
+	if st := om2.State(); st.CooldownElapsedNs != int64(24*time.Hour) {
+		t.Fatalf("offline reboot without net time must give zero credit, got %v", time.Duration(st.CooldownElapsedNs))
+	}
+
+	// Simulate verified network time +25h -> completes 48h cooldown and opens 2h confirm window
+	fc.netValid = true
+	fc.netUTC = fc.netUTC.Add(25 * time.Hour)
+	om2.ReconcileAtBoot(context.Background())
+	if st := om2.State(); st.UnsealState != store.UnsealConfirmWindow {
+		t.Fatalf("expected CONFIRM_WINDOW after verified 49h, got %+v", st)
+	}
+
+	// `aegis lock` cancels everything instantly
+	if err := om2.CancelAllRelaxations(); err != nil {
+		t.Fatalf("CancelAllRelaxations failed: %v", err)
+	}
+	if st := om2.State(); st.UnsealState != store.UnsealSealed || st.CooldownElapsedNs != 0 {
+		t.Fatalf("expected SEALED after lock, got %+v", st)
+	}
+}
+
+func TestChallengeAntiPasteAndTypoReset(t *testing.T) {
+	seg, err := GenerateSegment(100)
+	if err != nil || len(seg) != 100 {
+		t.Fatalf("GenerateSegment failed: %v len=%d", err, len(seg))
+	}
+
+	ev := &SegmentEvaluator{Target: "abc"}
+	base := time.Now()
+	if ev.Feed('a', base) != KeyAccepted {
+		t.Fatal("expected first key accepted")
+	}
+	// Paste burst (<18ms) resets
+	if ev.Feed('b', base.Add(5*time.Millisecond)) != KeyPasteReset {
+		t.Fatal("expected paste reset for <18ms delta")
+	}
+	// Typo resets
+	_ = ev.Feed('a', base.Add(100*time.Millisecond))
+	if ev.Feed('z', base.Add(200*time.Millisecond)) != KeyTypoReset {
+		t.Fatal("expected typo reset")
+	}
+	// Slow accurate typing succeeds
+	_ = ev.Feed('a', base.Add(300*time.Millisecond))
+	_ = ev.Feed('b', base.Add(400*time.Millisecond))
+	if ev.Feed('c', base.Add(500*time.Millisecond)) != KeySegmentComplete {
+		t.Fatal("expected segment completion")
+	}
+}
+
+func TestMonotonicBurnInAndPendingTimersImmuneToClockRoll(t *testing.T) {
+	mb := store.NewMemoryBackend()
+	stMgr := store.NewManager(mb, []byte("seed"))
+	fc := &fakeClock{
+		monoNs:   1_000_000_000,
+		wallUTC:  time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC),
+		netUTC:   time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC),
+		netValid: true,
+	}
+
+	om := NewManager(stMgr, fc)
+	_ = om.Enforce()
+	_ = om.UpdateState(func(s *store.PersistentState) {
+		s.PendingTunnels = append(s.PendingTunnels, store.PendingTunnelAdd{
+			ExePath:     `C:\xray.exe`,
+			RemainingNs: int64(TunnelAddDelay),
+		})
+	})
+
+	// Roll wall clock backwards by 30 days and forwards by 30 days -> must NOT advance timers
+	fc.wallUTC = fc.wallUTC.Add(-30 * 24 * time.Hour)
+	om.Tick(context.Background())
+	if st := om.State(); st.BurnInArmed || st.PendingTunnels[0].RemainingNs != int64(TunnelAddDelay) {
+		t.Fatalf("wall clock rollback altered monotonic timers: %+v", st)
+	}
+
+	// Advance monotonic clock by 30m -> tunnel matures, burn-in still unarmed
+	fc.monoNs += uint64(TunnelAddDelay)
+	om.Tick(context.Background())
+	if st := om.State(); st.BurnInArmed || st.PendingTunnels[0].RemainingNs > 0 {
+		t.Fatalf("expected tunnel to mature after 30m mono without arming burn-in, got %+v", st)
+	}
+
+	// Advance monotonic clock by 7 days -> burn-in auto-arms even if wall clock stayed behind
+	fc.monoNs += uint64(BurnInDuration)
+	om.Tick(context.Background())
+	if !om.State().BurnInArmed {
+		t.Fatal("expected burn-in to auto-arm after 7d monotonic elapsed")
+	}
+}

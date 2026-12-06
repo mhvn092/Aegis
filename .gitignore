@@ -1,0 +1,11 @@
+dist/
+.testdrive/
+internal/assets/wd/
+internal/assets/core/
+third_party/windivert/*.zip
+third_party/windivert/*.dll
+third_party/windivert/*.sys
+*.tmp
+*.exe
+*.sys
+*.dll
