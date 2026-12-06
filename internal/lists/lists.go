@@ -359,6 +359,7 @@ var DefaultTrustedTunnelNames = []string{
 	"hiddify.exe",
 	"HiddifyCli.exe",
 	"happ.exe",
+	"happd.exe",
 	"nekobox_core.exe",
 	"nekoray_core.exe",
 	"psiphon.exe",

@@ -344,6 +344,20 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 	obs := e.observeOnly
 	f, exists := e.flows[tuple]
 	if !exists {
+		if isLoopback {
+			rev := Tuple{Proto: tuple.Proto, SrcIP: tuple.DstIP, DstIP: tuple.SrcIP, SrcPort: tuple.DstPort, DstPort: tuple.SrcPort}
+			if _, revExists := e.flows[rev]; revExists {
+				f = &tcpFlow{
+					state:       StateAllowed,
+					createdAt:   now,
+					flightStart: now,
+					lastSeen:    now,
+					pid:         pid,
+				}
+				e.flows[tuple] = f
+				return Decision{Action: ActionPass, ProcessID: pid, Path: pathLabel}
+			}
+		}
 		f = &tcpFlow{
 			state:       StateNew,
 			createdAt:   now,
@@ -513,6 +527,10 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 				}
 				return Decision{Action: ActionHold, ProcessID: f.pid, Path: pathLabel}
 			}
+			if st == proto.StatusNotApplicable {
+				f.state = StateAllowed
+				return e.allowFlowLocked(f, obs, "", lists.VerdictAllow, "non-clienthello tls", pathLabel, now)
+			}
 			if st == proto.StatusMalformed {
 				return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, "malformed tls clienthello", pathLabel, now)
 			}
@@ -526,9 +544,6 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 			cRes := e.classifier.Classify(tlsRes.SNI)
 			if cRes.Verdict.IsBlocked() {
 				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
-			}
-			if tlsRes.HasECH && cRes.Verdict != lists.VerdictAllowProtected {
-				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, lists.VerdictBlockECH, "ech extension on non-protected domain", pathLabel, now)
 			}
 			f.state = StateAllowed
 			return e.allowFlowLocked(f, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
@@ -573,6 +588,10 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 					return Decision{Action: ActionPass, ProcessID: f.pid, Path: pathLabel}
 				}
 				return Decision{Action: ActionHold, ProcessID: f.pid, Path: pathLabel}
+			}
+			if st == proto.StatusNotApplicable {
+				f.state = StateAllowed
+				return e.allowFlowLocked(f, obs, "", lists.VerdictAllow, "socks5 server reply", pathLabel, now)
 			}
 			if st == proto.StatusMalformed {
 				return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, "malformed socks5 greeting", pathLabel, now)

@@ -32,7 +32,8 @@ func ParseSOCKS5Greeting(buf []byte) (int, ParseStatus) {
 	}
 	nMethods := int(buf[1])
 	if nMethods == 0 {
-		return 0, StatusMalformed
+		// Server-to-client SOCKS5 method selection reply (0x05 0x00) on loopback.
+		return 0, StatusNotApplicable
 	}
 	greetingLen := 2 + nMethods
 	if len(buf) < greetingLen {

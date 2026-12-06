@@ -232,6 +232,88 @@ func TestGoogleDNSPassesUnmodifiedForFakeIP(t *testing.T) {
 	}
 }
 
+func buildTestTLSClientHelloWithECH(sni string, includeECH bool) []byte {
+	var exts []byte
+	if includeECH {
+		exts = append(exts, 0xfe, 0x0d, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04)
+	}
+	nb := []byte(sni)
+	exts = append(exts, 0x00, 0x00)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(5+len(nb)))
+	exts = binary.BigEndian.AppendUint16(exts, uint16(3+len(nb)))
+	exts = append(exts, 0x00)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(nb)))
+	exts = append(exts, nb...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	var hs []byte
+	hs = append(hs, 0x01, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+	hs = append(hs, body...)
+
+	var rec []byte
+	rec = append(rec, 0x16, 0x03, 0x01)
+	rec = binary.BigEndian.AppendUint16(rec, uint16(len(hs)))
+	rec = append(rec, hs...)
+	return rec
+}
+
+func TestGreaseECHAllowedWhileRealECHOuterBlocked(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// Chrome/Xray GREASE ECH on normal domain (ps.freezen.shop) and googleusercontent must PASS
+	for i, host := range []string{"ps.freezen.shop", "lh3.googleusercontent.com"} {
+		hello := buildTestTLSClientHelloWithECH(host, true)
+		pkt := buildIPv4TCPPacket("10.0.0.2", "1.2.3.4", uint16(56000+i), 443, 1, 1, hello)
+		dec := eng.InspectPacket(pkt, false, now)
+		if dec.Action != ActionPass {
+			t.Fatalf("GREASE ECH on clean host %s should pass, got %+v", host, dec)
+		}
+	}
+
+	// Real ECH outer name (cloudflare-ech.com) MUST still block
+	helloECH := buildTestTLSClientHelloWithECH("cloudflare-ech.com", true)
+	pktECH := buildIPv4TCPPacket("10.0.0.2", "1.2.3.4", 56010, 443, 1, 1, helloECH)
+	decECH := eng.InspectPacket(pktECH, false, now)
+	if decECH.Action != ActionBlockRST || decECH.Verdict != lists.VerdictBlockECH {
+		t.Fatalf("cloudflare-ech.com must block with BLOCK_ECH, got %+v", decECH)
+	}
+}
+
+func TestTLSServerHelloAndLoopbackSOCKS5RepliesPass(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// TLS ServerHello (handshake type 0x02) must pass as non-ClientHello
+	shBody := append([]byte{0x03, 0x03}, make([]byte, 40)...)
+	shHS := append([]byte{0x02, 0x00, 0x00, byte(len(shBody))}, shBody...)
+	shRec := append([]byte{0x16, 0x03, 0x03, 0x00, byte(len(shHS))}, shHS...)
+	pSH := buildIPv4TCPPacket("10.0.0.2", "10.0.0.1", 443, 56100, 1, 1, shRec)
+	if dec := eng.InspectPacket(pSH, false, now); dec.Action != ActionPass {
+		t.Fatalf("TLS ServerHello must pass without BLOCK_MALFORMED, got %+v", dec)
+	}
+
+	// Loopback SOCKS5 server reply (0x05 0x00) standalone and on reverse flow must pass
+	pReply := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 10808, 56200, 1, 1, []byte{0x05, 0x00})
+	if dec := eng.InspectPacket(pReply, true, now); dec.Action != ActionPass {
+		t.Fatalf("SOCKS5 server reply 0x05 0x00 must pass, got %+v", dec)
+	}
+
+	// Forward loopback SOCKS5 flow followed by reverse server reply
+	pFwd := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 56201, 10808, 1, 1, []byte{0x05, 0x01, 0x00})
+	_ = eng.InspectPacket(pFwd, true, now)
+	pRev := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 10808, 56201, 1, 4, []byte{0x05, 0x00})
+	if dec := eng.InspectPacket(pRev, true, now); dec.Action != ActionPass {
+		t.Fatalf("reverse loopback flow must pass immediately, got %+v", dec)
+	}
+}
+
 func TestDecoyConflictingPacketBlockedIfAdult(t *testing.T) {
 	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
 	now := time.Now()
