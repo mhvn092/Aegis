@@ -230,6 +230,7 @@ func (cs *coreService) run(ctx context.Context) {
 					flags = windivert.FlagSniff | windivert.FlagRecvOnly
 				}
 				var openErr error
+				_ = guard.EnsureWinDivertServiceEnabled(filepath.Join(cs.binDir, "WinDivert64.sys"))
 				hFlow, _ = windivert.Open(windivert.FlowFilter, windivert.LayerFlow, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
 				hNet, openErr = windivert.Open(windivert.NetworkFilter, windivert.LayerNetwork, windivert.PriorityLowest, flags)
 				if openErr != nil {

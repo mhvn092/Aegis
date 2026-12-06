@@ -40,6 +40,7 @@ Remove-Item (Join-Path $InstallBin "AegisCore.exe.repair.tmp") -Force -ErrorActi
 Copy-Item (Join-Path $DistDir "*") $InstallBin -Force
 
 Write-Host "[3/4] Restoring auto-start/recovery and starting services..."
+sc.exe config WinDivert start= demand 2>$null | Out-Null
 foreach ($svcName in @("AegisSentinel", "AegisCore")) {
     sc.exe config $svcName start= auto | Out-Null
     sc.exe failure $svcName reset= 86400 actions= restart/0/restart/1000/restart/5000 | Out-Null

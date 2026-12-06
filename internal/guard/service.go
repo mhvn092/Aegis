@@ -2,6 +2,7 @@ package guard
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -84,6 +85,42 @@ func ConfigureServiceRecovery(name string) error {
 		return fmt.Errorf("SetRecoveryActions(%s): %w", name, err)
 	}
 	_ = s.SetRecoveryActionsOnNonCrashFailures(true)
+	return nil
+}
+
+// EnsureWinDivertServiceEnabled repairs the WinDivert kernel driver service if disabled or repointed.
+func EnsureWinDivertServiceEnabled(sysPath string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceWinDivert)
+	if err != nil {
+		// Not registered yet; WinDivertOpen will register it automatically.
+		return nil
+	}
+	defer s.Close()
+
+	cfg, err := s.Config()
+	if err != nil {
+		return err
+	}
+	needUpdate := cfg.StartType == mgr.StartDisabled
+	if sysPath != "" {
+		wantKernelPath := `\??\` + sysPath
+		if !strings.EqualFold(cfg.BinaryPathName, wantKernelPath) && !strings.EqualFold(cfg.BinaryPathName, sysPath) {
+			cfg.BinaryPathName = wantKernelPath
+			needUpdate = true
+		}
+	}
+	if needUpdate {
+		if cfg.StartType == mgr.StartDisabled {
+			cfg.StartType = mgr.StartManual
+		}
+		return s.UpdateConfig(cfg)
+	}
 	return nil
 }
 
