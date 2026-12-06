@@ -32,12 +32,23 @@ while ((Get-Date) -lt $deadline) {
     if (-not $alive) { break }
     Start-Sleep -Milliseconds 300
 }
-Get-Process AegisCore, AegisSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 400
+Get-Process aegis, aegis-rescue, AegisCore, AegisSentinel -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
 
 Write-Host "[2/4] Updating binaries in $InstallBin..."
 Remove-Item (Join-Path $InstallBin "AegisCore.exe.repair.tmp") -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $DistDir "*") $InstallBin -Force
+foreach ($item in (Get-ChildItem $DistDir -File)) {
+    $dest = Join-Path $InstallBin $item.Name
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            Copy-Item $item.FullName $dest -Force
+            break
+        } catch {
+            if ($try -eq 5) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
 
 Write-Host "[3/4] Restoring auto-start/recovery and starting services..."
 sc.exe config WinDivert start= demand 2>$null | Out-Null
