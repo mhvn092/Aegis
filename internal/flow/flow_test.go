@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -460,4 +461,128 @@ func TestSelfSocketBypassPreventsHFlowRace(t *testing.T) {
 		t.Fatalf("expected registered self UDP DNS socket to pass directly to 1.1.1.1, got %+v", dec)
 	}
 	eng.UnregisterSelfSocket(proto.ProtoUDP, udpAddr)
+}
+
+func TestRefreshFromWindowsSocketTables(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("tcp listen failed: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			defer c.Close()
+			time.Sleep(500 * time.Millisecond)
+		}
+	}()
+
+	conn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("tcp dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp listen failed: %v", err)
+	}
+	defer udpConn.Close()
+
+	pt := NewProcessTable()
+	pt.RefreshFromOS()
+
+	la := conn.LocalAddr().(*net.TCPAddr)
+	ra := conn.RemoteAddr().(*net.TCPAddr)
+	tcpTuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.AddrFrom4([4]byte(la.IP.To4())),
+		DstIP:   netip.AddrFrom4([4]byte(ra.IP.To4())),
+		SrcPort: uint16(la.Port),
+		DstPort: uint16(ra.Port),
+	}
+	wantPID := uint32(os.Getpid())
+	if got := pt.LookupOrRefresh(tcpTuple); got != wantPID {
+		t.Fatalf("TCP LookupOrRefresh = %d, want current PID %d", got, wantPID)
+	}
+
+	ua := udpConn.LocalAddr().(*net.UDPAddr)
+	udpTuple := Tuple{
+		Proto:   proto.ProtoUDP,
+		SrcIP:   netip.AddrFrom4([4]byte(ua.IP.To4())),
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		SrcPort: uint16(ua.Port),
+		DstPort: 53,
+	}
+	if got := pt.LookupOrRefresh(udpTuple); got != wantPID {
+		t.Fatalf("UDP LookupOrRefresh = %d, want current PID %d", got, wantPID)
+	}
+}
+
+func TestTrustedTunnelAppOuterBypassWhileLoopbackStillInspected(t *testing.T) {
+	pt := NewProcessTable()
+	const xrayPID = uint32(4242)
+	const browserPID = uint32(5151)
+
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), pt, func(pid uint32) bool {
+		return pid == xrayPID
+	})
+	now := time.Now()
+
+	// 1. Non-loopback outer TCP from trusted xray.exe (e.g. VLESS/REALITY obfuscated TLS record)
+	outerTuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("192.168.100.2"),
+		DstIP:   netip.MustParseAddr("45.10.20.30"),
+		SrcPort: 59001,
+		DstPort: 443,
+	}
+	pt.Set(outerTuple, xrayPID)
+	obfuscatedTLS := []byte{0x16, 0x03, 0x03, 0x00, 0x10, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE}
+	outerPkt := buildIPv4TCPPacket("192.168.100.2", "45.10.20.30", 59001, 443, 1, 1, obfuscatedTLS)
+	if dec := eng.InspectPacket(outerPkt, false, now); dec.Action != ActionPass || dec.Path != "TUN" {
+		t.Fatalf("trusted xray.exe outer tunnel must pass untouched, got %+v", dec)
+	}
+
+	// 2. Non-loopback UDP QUIC from trusted xray.exe must also pass
+	quicTuple := Tuple{
+		Proto:   proto.ProtoUDP,
+		SrcIP:   netip.MustParseAddr("192.168.100.2"),
+		DstIP:   netip.MustParseAddr("45.10.20.30"),
+		SrcPort: 59002,
+		DstPort: 443,
+	}
+	pt.Set(quicTuple, xrayPID)
+	s4 := netip.MustParseAddr("192.168.100.2").As4()
+	d4 := netip.MustParseAddr("45.10.20.30").As4()
+	quicPayload := []byte{0xC0, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00}
+	quicPkt := make([]byte, 28+len(quicPayload))
+	quicPkt[0] = 0x45
+	binary.BigEndian.PutUint16(quicPkt[2:4], uint16(len(quicPkt)))
+	quicPkt[8] = 64
+	quicPkt[9] = proto.ProtoUDP
+	copy(quicPkt[12:16], s4[:])
+	copy(quicPkt[16:20], d4[:])
+	binary.BigEndian.PutUint16(quicPkt[20:22], 59002)
+	binary.BigEndian.PutUint16(quicPkt[22:24], 443)
+	binary.BigEndian.PutUint16(quicPkt[24:26], uint16(8+len(quicPayload)))
+	copy(quicPkt[28:], quicPayload)
+	if dec := eng.InspectPacket(quicPkt, false, now); dec.Action != ActionPass || dec.Path != "TUN" {
+		t.Fatalf("trusted xray.exe QUIC must pass, got %+v", dec)
+	}
+
+	// 3. Browser traffic on loopback HTTP proxy -> pornhub.com STILL blocked
+	loopTuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 59003,
+		DstPort: 10809,
+	}
+	pt.Set(loopTuple, browserPID)
+	badConnect := []byte("CONNECT pornhub.com:443 HTTP/1.1\r\nHost: pornhub.com:443\r\n\r\n")
+	badPkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59003, 10809, 1, 1, badConnect)
+	if dec := eng.InspectPacket(badPkt, true, now); dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockCore {
+		t.Fatalf("expected loopback pornhub.com to still block with BLOCK_CORE, got %+v", dec)
+	}
 }

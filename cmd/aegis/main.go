@@ -56,7 +56,11 @@ func main() {
 		if s.DriverError != "" {
 			fmt.Printf("  Driver Error  : %s\n", s.DriverError)
 		}
-		fmt.Printf("  Probes        : ok=%v (last=%s)\n", s.LastProbeOK, s.LastProbeTime)
+		if s.ProbeDetail != "" {
+			fmt.Printf("  Probes        : ok=%v (%s, last=%s)\n", s.LastProbeOK, s.ProbeDetail, s.LastProbeTime)
+		} else {
+			fmt.Printf("  Probes        : ok=%v (last=%s)\n", s.LastProbeOK, s.LastProbeTime)
+		}
 		fmt.Printf("  Trusted Tunnels: %d (pending=%d) | Pending Appeals: %d\n", len(s.TrustedApps), s.PendingTunnels, s.PendingAppeals)
 		if len(s.LimpHistory) > 0 {
 			fmt.Println("  Recent LIMP Events:")

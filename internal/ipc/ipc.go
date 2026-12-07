@@ -55,6 +55,7 @@ type StatusPayload struct {
 	LimpHistory      []store.LimpEvent     `json:"limp_history,omitempty"`
 	LastProbeOK      bool                  `json:"last_probe_ok"`
 	LastProbeTime    string                `json:"last_probe_time,omitempty"`
+	ProbeDetail      string                `json:"probe_detail,omitempty"`
 	DriverError      string                `json:"driver_error,omitempty"`
 }
 

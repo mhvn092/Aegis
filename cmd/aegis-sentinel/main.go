@@ -123,6 +123,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 	var lastDriverError string
 	var lastWFPError string
 	var recentLogs []flow.LogEntry
+	var blockedLogs []flow.LogEntry
 	var gateWFP *wfp.Engine
 	var limpDynamicWFP *wfp.Engine
 
@@ -223,6 +224,14 @@ func (ss *sentinelService) run(ctx context.Context) {
 			if len(recentLogs) > 512 {
 				recentLogs = recentLogs[len(recentLogs)-512:]
 			}
+			for _, entry := range req.Logs {
+				if entry.Blocked {
+					blockedLogs = append(blockedLogs, entry)
+				}
+			}
+			if len(blockedLogs) > 256 {
+				blockedLogs = blockedLogs[len(blockedLogs)-256:]
+			}
 		}
 		if req.DriverFailed {
 			integrityOK := verifyAndRepairAssets()
@@ -276,6 +285,20 @@ func (ss *sentinelService) run(ctx context.Context) {
 			}
 			if !probe.Timestamp.IsZero() {
 				sp.LastProbeTime = probe.Timestamp.Format(time.RFC3339)
+				detail := fmt.Sprintf("filtered=%d/%d exempt=%d/%d", probe.FilteredOK, len(probe.Results), probe.ExemptOK, len(probe.Results))
+				if probe.FilteredOK == 0 {
+					for _, r := range probe.Results {
+						if r.FilteredError != "" {
+							detail += " err=" + r.FilteredError
+							break
+						}
+						if r.ExemptError != "" {
+							detail += " exemptErr=" + r.ExemptError
+							break
+						}
+					}
+				}
+				sp.ProbeDetail = detail
 			}
 			if curSt.UnsealState == store.UnsealCooldown && curSt.CooldownTargetNs > curSt.CooldownElapsedNs {
 				sp.CooldownRemain = time.Duration(curSt.CooldownTargetNs - curSt.CooldownElapsedNs).Round(time.Second).String()
@@ -299,12 +322,13 @@ func (ss *sentinelService) run(ctx context.Context) {
 			return ipc.Response{OK: true, Verdict: res.Verdict.String(), Reason: res.Reason, Message: res.Normalized}
 
 		case "log":
+			src := recentLogs
+			if req.Flag {
+				src = blockedLogs
+			}
 			var out []flow.LogEntry
-			for i := len(recentLogs) - 1; i >= 0; i-- {
-				if req.Flag && !recentLogs[i].Blocked {
-					continue
-				}
-				out = append(out, recentLogs[i])
+			for i := len(src) - 1; i >= 0; i-- {
+				out = append(out, src[i])
 				if req.Limit > 0 && len(out) >= req.Limit {
 					break
 				}

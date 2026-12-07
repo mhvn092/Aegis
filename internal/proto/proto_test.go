@@ -77,9 +77,14 @@ func TestParseTLSClientHello_PQAndFragmented(t *testing.T) {
 		t.Fatalf("unexpected ECH result: st=%v res=%+v", st, resECH)
 	}
 
-	// Malformed
-	if _, st := ParseTLSClientHello([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x99, 0x00, 0x00, 0x01, 0x00}); st != StatusMalformed {
-		t.Fatalf("expected StatusMalformed, got %v", st)
+	// Encrypted mid-stream / non-ClientHello handshake record (e.g. TLS 1.3 pre-existing connection) -> NotApplicable
+	if _, st := ParseTLSClientHello([]byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x99, 0x00, 0x00, 0x01, 0x00}); st != StatusNotApplicable {
+		t.Fatalf("expected StatusNotApplicable for encrypted/non-ClientHello handshake record, got %v", st)
+	}
+
+	// Corrupted ClientHello (handshake type 0x01 with invalid length/body) -> Malformed
+	if _, st := ParseTLSClientHello([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00}); st != StatusMalformed {
+		t.Fatalf("expected StatusMalformed for corrupted ClientHello, got %v", st)
 	}
 }
 

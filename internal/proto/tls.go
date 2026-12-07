@@ -77,13 +77,8 @@ func ParseTLSClientHello(buf []byte) (TLSResult, ParseStatus) {
 
 		// Check if we have the full ClientHello handshake message header + body.
 		if len(handshakeBuf) >= 4 {
-			if handshakeBuf[0] != 0x01 { // HandshakeType: ClientHello (1)
-				switch handshakeBuf[0] {
-				case 0x02, 0x04, 0x08, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x14:
-					return TLSResult{}, StatusNotApplicable
-				default:
-					return TLSResult{}, StatusMalformed
-				}
+			if handshakeBuf[0] != 0x01 { // Not a ClientHello (ServerHello/encrypted TLS handshake record on pre-existing connection)
+				return TLSResult{}, StatusNotApplicable
 			}
 			hsLen := int(handshakeBuf[1])<<16 | int(handshakeBuf[2])<<8 | int(handshakeBuf[3])
 			if hsLen > 16384 || hsLen < 34 {

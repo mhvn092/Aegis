@@ -174,6 +174,7 @@ func (cs *coreService) run(ctx context.Context) {
 
 	var lastDriverErrMu sync.Mutex
 	var lastDriverErr string
+	var dynWFPErr string
 	setDriverErr := func(s string) {
 		lastDriverErrMu.Lock()
 		lastDriverErr = s
@@ -183,6 +184,16 @@ func (cs *coreService) run(ctx context.Context) {
 		lastDriverErrMu.Lock()
 		defer lastDriverErrMu.Unlock()
 		return lastDriverErr
+	}
+	setDynWFPErr := func(s string) {
+		lastDriverErrMu.Lock()
+		dynWFPErr = s
+		lastDriverErrMu.Unlock()
+	}
+	getDynWFPErr := func() string {
+		lastDriverErrMu.Lock()
+		defer lastDriverErrMu.Unlock()
+		return dynWFPErr
 	}
 
 	applyNetMode := func(newMode store.NetMode, apps []store.TrustedApp) {
@@ -196,12 +207,15 @@ func (cs *coreService) run(ctx context.Context) {
 		needPermit := newMode == store.ModeNormal || newMode == store.ModeRecovering
 		if needPermit {
 			if dynWFP == nil {
-				if w, err := wfp.OpenEngine("AegisCore Dynamic Permit", true); err == nil {
-					if err := w.InstallDynamicPermit(); err == nil {
-						dynWFP = w
-					} else {
-						_ = w.Close()
-					}
+				w, err := wfp.OpenEngine("AegisCore Dynamic Permit", true)
+				if err != nil {
+					setDynWFPErr(err.Error())
+				} else if err := w.InstallDynamicPermit(); err != nil {
+					setDynWFPErr(err.Error())
+					_ = w.Close()
+				} else {
+					dynWFP = w
+					setDynWFPErr("")
 				}
 			}
 			if dynWFP != nil {
@@ -209,9 +223,12 @@ func (cs *coreService) run(ctx context.Context) {
 					_ = dynWFP.PermitTrustedTunnelAppQUIC(a.ExePath)
 				}
 			}
-		} else if dynWFP != nil {
-			_ = dynWFP.Close()
-			dynWFP = nil
+		} else {
+			if dynWFP != nil {
+				_ = dynWFP.Close()
+				dynWFP = nil
+			}
+			setDynWFPErr("")
 		}
 
 		// Manage targeted local HTTPS path filter for mixed platforms (Reddit & 4chan)
@@ -334,12 +351,19 @@ func (cs *coreService) run(ctx context.Context) {
 			}
 
 			curErr := getDriverErr()
+			combinedErr := curErr
+			if wfpErr := getDynWFPErr(); wfpErr != "" {
+				if combinedErr != "" {
+					combinedErr += "; "
+				}
+				combinedErr += "core-wfp: " + wfpErr
+			}
 			resp, err := ipc.Call(ipc.PipeHydra, ipc.Request{
 				Command:        "hydra-ping",
 				AllowedPackets: allowed,
 				BlockedPackets: blocked,
 				DriverFailed:   curErr != "",
-				DriverError:    curErr,
+				DriverError:    combinedErr,
 				Logs:           deltaLogs,
 			}, 1500*time.Millisecond)
 

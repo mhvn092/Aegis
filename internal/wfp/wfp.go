@@ -474,11 +474,15 @@ func (e *Engine) addSimpleFilterLocked(key windows.GUID, name string, layer wind
 	if len(conds) > 0 {
 		condPtr = &conds[0]
 	}
+	var provPtr *windows.GUID
+	if !e.dynamic {
+		provPtr = &ProviderKey
+	}
 	f := Filter0{
 		FilterKey:           key,
 		DisplayData:         DisplayData0{Name: nPtr},
 		Flags:               flags,
-		ProviderKey:         &ProviderKey,
+		ProviderKey:         provPtr,
 		LayerKey:            layer,
 		SubLayerKey:         SublayerKey,
 		Weight:              Value0{Type: FWP_UINT8, Value: weight},

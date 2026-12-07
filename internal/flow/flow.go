@@ -83,13 +83,16 @@ type tcpFlow struct {
 }
 
 type ProcessTable struct {
-	mu    sync.RWMutex
-	byKey map[Tuple]uint32
+	mu          sync.RWMutex
+	byKey       map[Tuple]uint32
+	udpByPort   map[uint16]uint32
+	lastRefresh time.Time
 }
 
 func NewProcessTable() *ProcessTable {
 	return &ProcessTable{
-		byKey: make(map[Tuple]uint32),
+		byKey:     make(map[Tuple]uint32),
+		udpByPort: make(map[uint16]uint32),
 	}
 }
 
@@ -141,13 +144,15 @@ type Engine struct {
 	selfMu      sync.RWMutex
 	selfSockets map[selfSocketKey]struct{}
 
-	mu      sync.Mutex
-	flows   map[Tuple]*tcpFlow
-	logs    []LogEntry
-	logHead int
-	nextSeq uint64
-	blocked uint64
-	allowed uint64
+	mu          sync.Mutex
+	flows       map[Tuple]*tcpFlow
+	logs        []LogEntry
+	logHead     int
+	blockedLogs []LogEntry
+	blockedHead int
+	nextSeq     uint64
+	blocked     uint64
+	allowed     uint64
 }
 
 func NewEngine(c *classify.Classifier, pt *ProcessTable, trustedCheck func(pid uint32) bool) *Engine {
@@ -158,6 +163,7 @@ func NewEngine(c *classify.Classifier, pt *ProcessTable, trustedCheck func(pid u
 		selfSockets:  make(map[selfSocketKey]struct{}),
 		flows:        make(map[Tuple]*tcpFlow),
 		logs:         make([]LogEntry, 0, 512),
+		blockedLogs:  make([]LogEntry, 0, 256),
 	}
 }
 
@@ -278,6 +284,23 @@ func (e *Engine) Stats() (allowed, blocked uint64) {
 func (e *Engine) RecentLogs(onlyBlocked bool, limit int) []LogEntry {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if onlyBlocked {
+		n := len(e.blockedLogs)
+		var out []LogEntry
+		for i := 0; i < n; i++ {
+			var idx int
+			if n < 256 {
+				idx = n - 1 - i
+			} else {
+				idx = (e.blockedHead - 1 - i + 256) % 256
+			}
+			out = append(out, e.blockedLogs[idx])
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
 	n := len(e.logs)
 	var out []LogEntry
 	// Walk newest -> oldest even when the 512-entry ring buffer has wrapped.
@@ -288,11 +311,7 @@ func (e *Engine) RecentLogs(onlyBlocked bool, limit int) []LogEntry {
 		} else {
 			idx = (e.logHead - 1 - i + 512) % 512
 		}
-		entry := e.logs[idx]
-		if onlyBlocked && !entry.Blocked {
-			continue
-		}
-		out = append(out, entry)
+		out = append(out, e.logs[idx])
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -305,6 +324,12 @@ func (e *Engine) recordLog(entry LogEntry) {
 	entry.Seq = e.nextSeq
 	if entry.Blocked {
 		e.blocked++
+		if len(e.blockedLogs) < 256 {
+			e.blockedLogs = append(e.blockedLogs, entry)
+		} else {
+			e.blockedLogs[e.blockedHead] = entry
+			e.blockedHead = (e.blockedHead + 1) % 256
+		}
 	} else {
 		e.allowed++
 	}
@@ -333,7 +358,7 @@ func (e *Engine) InspectPacket(raw []byte, isLoopback bool, now time.Time) Decis
 
 	var pid uint32
 	if e.procTable != nil {
-		pid = e.procTable.Lookup(tuple)
+		pid = e.procTable.LookupOrRefresh(tuple)
 	}
 
 	e.mu.Lock()
@@ -341,6 +366,9 @@ func (e *Engine) InspectPacket(raw []byte, isLoopback bool, now time.Time) Decis
 	e.mu.Unlock()
 	if e.isSelfSocket(pkt.Proto, pkt.SrcIP, pkt.SrcPort) || (selfPID != 0 && pid == selfPID) || pkt.DstIP == mixedFilterIP {
 		return Decision{Action: ActionPass, ProcessID: pid, Path: "PF"}
+	}
+	if !isLoopback && pid != 0 && e.trustedCheck != nil && e.trustedCheck(pid) {
+		return Decision{Action: ActionPass, ProcessID: pid, Path: "TUN"}
 	}
 
 	pathLabel := "A"
