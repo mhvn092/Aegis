@@ -345,5 +345,10 @@ func (m *Manager) Enforce() error {
 		m.state.EnforcedAt = m.clock.WallUTC()
 	}
 	m.state.NetMode = store.ModeNormal
+	m.state.UnsealState = store.UnsealSealed
+	m.state.CooldownElapsedNs = 0
+	m.state.CooldownTargetNs = 0
+	m.state.ConfirmRemainingNs = 0
+	m.state.PauseRemainingNs = 0
 	return m.store.SealState(m.state)
 }

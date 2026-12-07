@@ -75,12 +75,11 @@ func main() {
 
 	switch chosen {
 	case "pause":
-		// Prefer live Sentinel verification (which consumes the code on success).
-		// Fall back to offline state seal + code wipe only when Sentinel isn't reachable.
+		// Keep the emergency code reusable while testing; if an older running Sentinel deletes
+		// the record during IPC pause-2h, SaveRecord below immediately restores it.
 		resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "pause-2h", Code: code}, 2*time.Second)
+		_ = recovery.SaveRecord(rec, "")
 		if err != nil || !resp.OK {
-			_ = os.Remove(recovery.RecoveryFilePath)
-			_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
 			stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
 			st, _ := stMgr.LoadState()
 			st.NetMode = store.ModeMaintenance
@@ -88,7 +87,7 @@ func main() {
 			_ = stMgr.SealState(st)
 		}
 		_ = wfp.RemoveAllAegisObjects()
-		fmt.Println("AEGIS paused for 2 hours and WFP gate filters cleared. Re-sealing will generate a new emergency code.")
+		fmt.Println("AEGIS paused for 2 hours and WFP gate filters cleared. Your emergency code was preserved (reusable mode).")
 
 	case "uninstall":
 		fmt.Println("Removing WFP filters, services, hosts entries, policies, and files...")
@@ -119,9 +118,9 @@ func runInitInstall() {
 		fmt.Fprintf(os.Stderr, "GenerateCode failed: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("\nIMPORTANT: Write down or print this SINGLE-USE Emergency Code and give it to a trusted person:")
+	fmt.Println("\nIMPORTANT: Write down or print this Emergency Code (reusable during testing) and keep it safe:")
 	fmt.Printf("\n    %s\n\n", code)
-	fmt.Println("This code will NEVER be shown again. You must type it back now to confirm you saved it.")
+	fmt.Println("Type it back now to confirm you saved it.")
 
 	rd := bufio.NewReader(os.Stdin)
 	for {

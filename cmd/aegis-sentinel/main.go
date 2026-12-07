@@ -28,7 +28,6 @@ import (
 	"aegis/internal/store"
 	"aegis/internal/wfp"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -436,6 +435,11 @@ func (ss *sentinelService) run(ctx context.Context) {
 			stNow := odyMgr.State()
 			ctrl.SetMode(stNow.NetMode)
 			syncWFPForMode(stNow.NetMode)
+			if stNow.NetMode == store.ModeNormal || stNow.NetMode == store.ModeRecovering || stNow.NetMode == store.ModeLimp {
+				_ = guard.SyncHostsSection("", rulesDB.UserBlocks, true)
+				_ = guard.SyncProxyBypassForMixedPlatforms(true)
+				_ = guard.ApplyBrowserPolicies(true, stNow.LockBrowserProxy)
+			}
 			return ipc.Response{OK: true, Message: "all relaxation timers cancelled; system SEALED"}
 
 		case "pause-2h":
@@ -454,9 +458,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			if !ok {
 				return ipc.Response{OK: false, Error: "invalid emergency code"}
 			}
-			// Single-use emergency code consumed on pause
-			_ = os.Remove(recovery.RecoveryFilePath)
-			_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
+			// Reusable emergency code mode (kept intact during testing/rollout)
 			_ = odyMgr.UpdateState(func(s *store.PersistentState) {
 				s.NetMode = store.ModeMaintenance
 				s.PauseRemainingNs = odysseus.EmergencyPauseNs
@@ -466,7 +468,9 @@ func (ss *sentinelService) run(ctx context.Context) {
 			_ = guard.SyncHostsSection("", nil, false)
 			_ = guard.SyncProxyBypassForMixedPlatforms(false)
 			_ = guard.ApplyBrowserPolicies(false, false)
-			return ipc.Response{OK: true, Message: "2h maintenance pause active"}
+			_ = guard.HardenServiceDACL(guard.ServiceCore, true)
+			_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
+			return ipc.Response{OK: true, Message: "2h maintenance pause active (emergency code preserved)"}
 
 		default:
 			return ipc.Response{OK: false, Error: "unknown command"}

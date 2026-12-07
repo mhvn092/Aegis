@@ -1,6 +1,8 @@
 package recovery
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,5 +46,40 @@ func TestGenerateHashAndVerifyCode(t *testing.T) {
 	ok, wait, err := VerifyCode(&rec, code, now)
 	if ok || err == nil || wait <= 0 {
 		t.Fatalf("expected rate limit after %d failures, got ok=%v wait=%v err=%v", MaxFreeAttempts+1, ok, wait, err)
+	}
+}
+
+func TestEmergencyCodeReusableAcrossMultiplePauses(t *testing.T) {
+	code, err := GenerateCode()
+	if err != nil {
+		t.Fatalf("GenerateCode failed: %v", err)
+	}
+	rec, err := HashCode(code)
+	if err != nil {
+		t.Fatalf("HashCode failed: %v", err)
+	}
+
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	if err := SaveRecord(rec, recPath); err != nil {
+		t.Fatalf("SaveRecord failed: %v", err)
+	}
+
+	// Simulate 3 separate pauses: verify code, save record back (without deleting), confirm intact.
+	now := time.Now().UTC()
+	for pause := 1; pause <= 3; pause++ {
+		loaded, err := LoadRecord(recPath)
+		if err != nil {
+			t.Fatalf("pause %d: LoadRecord failed: %v", pause, err)
+		}
+		ok, wait, err := VerifyCode(&loaded, code, now)
+		if err != nil || !ok || wait != 0 {
+			t.Fatalf("pause %d: expected reusable code verification to pass, got ok=%v wait=%v err=%v", pause, ok, wait, err)
+		}
+		if err := SaveRecord(loaded, recPath); err != nil {
+			t.Fatalf("pause %d: SaveRecord failed: %v", pause, err)
+		}
+		if _, err := os.Stat(recPath); err != nil {
+			t.Fatalf("pause %d: recovery file missing after pause: %v", pause, err)
+		}
 	}
 }
