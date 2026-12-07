@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -294,6 +295,7 @@ func (h *Handle) Recv(packet []byte, addr *Address) (int, error) {
 		uintptr(unsafe.Pointer(&recvLen)),
 		uintptr(unsafe.Pointer(addr)),
 	)
+	runtime.KeepAlive(packet)
 	if r1 == 0 {
 		return 0, lastErr
 	}

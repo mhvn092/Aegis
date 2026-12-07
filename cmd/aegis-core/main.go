@@ -396,8 +396,23 @@ func runFlowLoop(ctx context.Context, h *windivert.Handle, pt *flow.ProcessTable
 }
 
 func runPacketLoop(ctx context.Context, h *windivert.Handle, eng *flow.Engine, sniffOnly bool) {
-	buf := make([]byte, 65535*4)
-	addrs := make([]windivert.Address, windivert.BatchMax)
+	buf := make([]byte, 65535)
+	var addr windivert.Address
+	var lastSendErrAt time.Time
+
+	sendPacket := func(pkt []byte, a *windivert.Address) {
+		if len(pkt) == 0 {
+			return
+		}
+		windivert.CalcChecksums(pkt, a, 0)
+		if _, err := h.Send(pkt, a); err != nil {
+			now := time.Now()
+			if now.Sub(lastSendErrAt) >= 5*time.Second {
+				lastSendErrAt = now
+				eng.RecordExternalEvent("windivert-send", "", err.Error(), true, false)
+			}
+		}
+	}
 
 	for {
 		select {
@@ -405,77 +420,42 @@ func runPacketLoop(ctx context.Context, h *windivert.Handle, eng *flow.Engine, s
 			return
 		default:
 		}
-		nBytes, cnt, err := h.RecvEx(buf, addrs)
-		if err != nil || cnt == 0 {
+		nBytes, err := h.Recv(buf, &addr)
+		if err != nil || nBytes <= 0 {
 			if ctx.Err() != nil {
 				return
 			}
 			continue
 		}
+		raw := buf[:nBytes]
 		if sniffOnly {
-			// In OBSERVE mode, WinDivert is opened SNIFF|RECVONLY — split packet boundaries if needed;
-			// inspect single packet via Recv fallback or length header.
-			// Actually for RecvEx packet boundaries, parse IPv4/IPv6 total length cleanly:
-			pos := 0
-			for i := 0; i < cnt && pos < nBytes; i++ {
-				pktLen := packetByteLength(buf[pos:nBytes])
-				if pktLen <= 0 || pos+pktLen > nBytes {
-					break
-				}
-				eng.InspectPacket(buf[pos:pos+pktLen], addrs[i].Loopback(), time.Now())
-				pos += pktLen
-			}
+			eng.InspectPacket(raw, addr.Loopback(), time.Now())
 			continue
 		}
 
-		pos := 0
-		for i := 0; i < cnt && pos < nBytes; i++ {
-			pktLen := packetByteLength(buf[pos:nBytes])
-			if pktLen <= 0 || pos+pktLen > nBytes {
-				break
+		dec := eng.InspectPacket(raw, addr.Loopback(), time.Now())
+		switch dec.Action {
+		case flow.ActionPass:
+			for _, hp := range dec.HeldPackets {
+				aCopy := addr
+				sendPacket(hp, &aCopy)
 			}
-			raw := buf[pos : pos+pktLen]
-			addr := addrs[i]
-			pos += pktLen
-
-			dec := eng.InspectPacket(raw, addr.Loopback(), time.Now())
-			switch dec.Action {
-			case flow.ActionPass:
-				for _, hp := range dec.HeldPackets {
-					aCopy := addr
-					_, _ = h.Send(hp, &aCopy)
-				}
-				if len(dec.HeldPackets) == 0 {
-					_, _ = h.Send(raw, &addr)
-				}
-			case flow.ActionHold:
-				// Buffered in flow table awaiting handshake completion
-			case flow.ActionBlockDrop:
-				// Drop silently
-			case flow.ActionBlockRST, flow.ActionInjectReply:
-				if len(dec.ReplyPacket) > 0 {
-					replyAddr := addr
-					replyAddr.SetInboundReply(addr.Loopback(), addr.IPv6())
-					windivert.CalcChecksums(dec.ReplyPacket, &replyAddr, 0)
-					_, _ = h.Send(dec.ReplyPacket, &replyAddr)
-				}
+			if len(dec.HeldPackets) == 0 {
+				aCopy := addr
+				sendPacket(raw, &aCopy)
+			}
+		case flow.ActionHold:
+			// Buffered in flow table awaiting handshake completion
+		case flow.ActionBlockDrop:
+			// Drop silently
+		case flow.ActionBlockRST, flow.ActionInjectReply:
+			if len(dec.ReplyPacket) > 0 {
+				replyAddr := addr
+				replyAddr.SetInboundReply(addr.Loopback(), addr.IPv6())
+				sendPacket(dec.ReplyPacket, &replyAddr)
 			}
 		}
 	}
-}
-
-func packetByteLength(b []byte) int {
-	if len(b) < 20 {
-		return len(b)
-	}
-	ver := b[0] >> 4
-	if ver == 4 {
-		return int(b[2])<<8 | int(b[3])
-	}
-	if ver == 6 && len(b) >= 40 {
-		return 40 + (int(b[4])<<8 | int(b[5]))
-	}
-	return 0
 }
 
 func queryProcessExePath(pid uint32) (string, bool) {
