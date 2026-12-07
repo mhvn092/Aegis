@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math/big"
-	"strings"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -123,8 +122,8 @@ func RunChallengeChars(totalChars int) error {
 	var origMode uint32
 	r1, _, _ := procGetConsoleMode.Call(uintptr(hIn), uintptr(unsafe.Pointer(&origMode)))
 	if r1 != 0 {
-		// Disable line input & echo input; read raw key events one by one (§10)
-		newMode := origMode &^ (0x0002 | 0x0004)
+		// Disable line input, echo input, window buffer size events, and mouse input (§10)
+		newMode := origMode &^ (0x0002 | 0x0004 | 0x0008 | 0x0010)
 		_, _, _ = procSetConsoleMode.Call(uintptr(hIn), uintptr(newMode))
 		defer procSetConsoleMode.Call(uintptr(hIn), uintptr(origMode))
 	}
@@ -167,7 +166,7 @@ func RunPresetChallenge(prompt string) error {
 	var origMode uint32
 	r1, _, _ := procGetConsoleMode.Call(uintptr(hIn), uintptr(unsafe.Pointer(&origMode)))
 	if r1 != 0 {
-		newMode := origMode &^ (0x0002 | 0x0004)
+		newMode := origMode &^ (0x0002 | 0x0004 | 0x0008 | 0x0010)
 		_, _, _ = procSetConsoleMode.Call(uintptr(hIn), uintptr(newMode))
 		defer procSetConsoleMode.Call(uintptr(hIn), uintptr(origMode))
 	}
@@ -235,11 +234,25 @@ func readConsoleChar(hIn windows.Handle) (rune, uint16, error) {
 		if r1 == 0 {
 			return 0, 0, err
 		}
-		if read > 1 {
-			// Multiple events arriving in a single ReadConsoleInput batch indicates paste
-			return 0, uint16(read), nil
+		if read == 0 {
+			continue
 		}
-		rec := recs[0]
+		n := int(read)
+		if n > len(recs) {
+			n = len(recs)
+		}
+		if ch, repeat, ok := parseConsoleBatch(recs[:n]); ok {
+			return ch, repeat, nil
+		}
+	}
+}
+
+func parseConsoleBatch(recs []inputRecord) (ch rune, repeat uint16, hasChar bool) {
+	printableCount := 0
+	var firstChar rune
+
+	for i := range recs {
+		rec := recs[i]
 		if rec.EventType != 0x0001 { // KEY_EVENT
 			continue
 		}
@@ -248,9 +261,28 @@ func readConsoleChar(hIn windows.Handle) (rune, uint16, error) {
 			continue
 		}
 		r := utf16.Decode([]uint16{ke.UnicodeChar})[0]
-		if strings.ContainsRune("\r\n\t", r) {
+		if r == 3 || r == 27 { // Ctrl+C or Esc
+			return r, 1, true
+		}
+		// Skip Enter, Tab, Backspace, and other control characters (< 32)
+		if r < 32 {
 			continue
 		}
-		return r, ke.RepeatCount, nil
+		cnt := int(ke.RepeatCount)
+		if cnt < 1 {
+			cnt = 1
+		}
+		if printableCount == 0 {
+			firstChar = r
+		}
+		printableCount += cnt
 	}
+
+	if printableCount == 0 {
+		return 0, 0, false
+	}
+	if printableCount == 1 {
+		return firstChar, 1, true
+	}
+	return 0, uint16(printableCount), true
 }

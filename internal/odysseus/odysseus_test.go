@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 	"time"
+	"unsafe"
 
 	"aegis/internal/store"
 )
@@ -145,5 +146,51 @@ func TestMonotonicBurnInAndPendingTimersImmuneToClockRoll(t *testing.T) {
 	om.Tick(context.Background())
 	if !om.State().BurnInArmed {
 		t.Fatal("expected burn-in to auto-arm after 7d monotonic elapsed")
+	}
+}
+
+func makeKeyRecord(keyDown bool, repeat uint16, ch uint16) inputRecord {
+	var rec inputRecord
+	rec.EventType = 0x0001
+	ke := (*keyEventRecord)(unsafe.Pointer(&rec.Event[0]))
+	if keyDown {
+		ke.KeyDown = 1
+	}
+	ke.RepeatCount = repeat
+	ke.UnicodeChar = ch
+	return rec
+}
+
+func TestParseConsoleBatchIgnoresShiftKeyUpAndMouse(t *testing.T) {
+	// 1. Shift keydown + 'A' keydown + 'A' keyup + mouse event -> must return single 'A', repeat=1
+	batch := []inputRecord{
+		makeKeyRecord(true, 1, 0),    // Shift down (UnicodeChar=0)
+		makeKeyRecord(true, 1, 'A'),  // 'A' down
+		makeKeyRecord(false, 1, 'A'), // 'A' up
+		{EventType: 0x0002},          // MOUSE_EVENT
+	}
+	ch, rep, ok := parseConsoleBatch(batch)
+	if !ok || ch != 'A' || rep != 1 {
+		t.Fatalf("expected ('A', 1, true), got (%q, %d, %v)", ch, rep, ok)
+	}
+
+	// 2. Two printable KeyDown events in one batch -> must flag burst/paste (repeat=2)
+	pasteBatch := []inputRecord{
+		makeKeyRecord(true, 1, 'A'),
+		makeKeyRecord(true, 1, 'B'),
+	}
+	_, rep2, ok2 := parseConsoleBatch(pasteBatch)
+	if !ok2 || rep2 != 2 {
+		t.Fatalf("expected paste detection repeat=2 ok=true, got rep=%d ok=%v", rep2, ok2)
+	}
+
+	// 3. Only Shift + KeyUp + Backspace -> ignored (hasChar=false)
+	ignoredBatch := []inputRecord{
+		makeKeyRecord(true, 1, 0),
+		makeKeyRecord(false, 1, 'x'),
+		makeKeyRecord(true, 1, 8), // Backspace
+	}
+	if _, _, ok3 := parseConsoleBatch(ignoredBatch); ok3 {
+		t.Fatal("expected batch with no printable keydown to return hasChar=false")
 	}
 }
