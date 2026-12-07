@@ -21,7 +21,9 @@ func TestSyncHostsSection(t *testing.T) {
 	s := string(b)
 	if !strings.Contains(s, "127.0.0.1 localhost") ||
 		!strings.Contains(s, "0.0.0.0 pornhub.com") ||
-		!strings.Contains(s, "0.0.0.0 4chan.org") ||
+		!strings.Contains(s, "0.0.0.0 x.com") ||
+		!strings.Contains(s, "127.0.22.44 4chan.org") ||
+		!strings.Contains(s, "127.0.22.44 www.reddit.com") ||
 		!strings.Contains(s, "0.0.0.0 custom-test.com") {
 		t.Fatalf("unexpected hosts content:\n%s", s)
 	}

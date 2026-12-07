@@ -146,11 +146,61 @@ func NormalizeDomain(raw string) (string, bool) {
 	return ascii, true
 }
 
+// SuffixSet is a compact flat hash-set supporting O(labels) domain suffix matching
+// for large embedded blocklists (~500k domains) with minimal memory overhead.
+type SuffixSet struct {
+	domains map[string]struct{}
+}
+
+func NewSuffixSet(domains ...string) *SuffixSet {
+	s := &SuffixSet{
+		domains: make(map[string]struct{}, len(domains)),
+	}
+	for _, d := range domains {
+		if d != "" {
+			s.domains[d] = struct{}{}
+		}
+	}
+	return s
+}
+
+func (s *SuffixSet) Match(normDomain string) bool {
+	if s == nil || len(s.domains) == 0 || normDomain == "" {
+		return false
+	}
+	cur := normDomain
+	for cur != "" {
+		if _, ok := s.domains[cur]; ok {
+			return true
+		}
+		dot := strings.IndexByte(cur, '.')
+		if dot < 0 {
+			break
+		}
+		cur = cur[dot+1:]
+	}
+	return false
+}
+
+var (
+	embeddedOnce sync.Once
+	embeddedSet  *SuffixSet
+)
+
+func getEmbeddedNSFWSet() *SuffixSet {
+	embeddedOnce.Do(func() {
+		embeddedSet = NewSuffixSet(lists.LoadEmbeddedNSFW()...)
+	})
+	return embeddedSet
+}
+
 // Classifier implements the §4.2 deterministic classification pipeline.
 type Classifier struct {
 	mu           sync.RWMutex
 	coreTrie     *SuffixTrie
+	embeddedSet  *SuffixSet
 	platformTrie *SuffixTrie
+	mixedTrie    *SuffixTrie
 	userTrie     *SuffixTrie
 	allowTrie    *SuffixTrie
 	syncTrie     *SuffixTrie
@@ -163,7 +213,9 @@ type Classifier struct {
 func NewClassifier(userDomains, syncDomains, appeals []string) *Classifier {
 	c := &Classifier{
 		coreTrie:     NewSuffixTrie(lists.CoreAdultDomains...),
+		embeddedSet:  getEmbeddedNSFWSet(),
 		platformTrie: NewSuffixTrie(lists.PlatformDomains...),
+		mixedTrie:    NewSuffixTrie(lists.MixedPlatformSuffixes...),
 		userTrie:     NewSuffixTrie(userDomains...),
 		allowTrie:    NewSuffixTrie(lists.ProtectedAllowlist...),
 		syncTrie:     NewSuffixTrie(syncDomains...),
@@ -223,6 +275,14 @@ func (c *Classifier) IsProtectedAllowlisted(raw string) bool {
 	return c.allowTrie.Match(norm)
 }
 
+func (c *Classifier) IsMixedPlatform(raw string) bool {
+	norm, ok := NormalizeDomain(raw)
+	if !ok {
+		return false
+	}
+	return c.mixedTrie.Match(norm)
+}
+
 type Result struct {
 	Normalized string
 	Verdict    lists.Verdict
@@ -253,8 +313,8 @@ func (c *Classifier) Classify(raw string) Result {
 	_, appealed := c.appeals[norm]
 	c.mu.RUnlock()
 
-	// Stage 1: Core blocklist and adjacent-platform list (always win).
-	if c.coreTrie.Match(norm) {
+	// Stage 1: Core blocklist (compiled + embedded 497k NSFW dataset) and adjacent-platform list (always win).
+	if c.coreTrie.Match(norm) || c.embeddedSet.Match(norm) {
 		return Result{Normalized: norm, Verdict: lists.VerdictBlockCore, Reason: "core adult list"}
 	}
 	if c.platformTrie.Match(norm) || matchesPlatformPrefix(norm) {

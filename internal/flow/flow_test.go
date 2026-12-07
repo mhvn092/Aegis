@@ -72,7 +72,7 @@ func TestOneByteFragmentationAndOutOfOrder(t *testing.T) {
 	now := time.Now()
 
 	// Blocked domain split into 1-byte segments sent out-of-order
-	hello := buildTestTLSClientHello("www.reddit.com", 50)
+	hello := buildTestTLSClientHello("x.com", 50)
 	var heldCount int
 	var gotBlock bool
 
@@ -96,7 +96,7 @@ func TestOneByteFragmentationAndOutOfOrder(t *testing.T) {
 		}
 	}
 	if !gotBlock || heldCount == 0 {
-		t.Fatalf("expected fragmented reddit.com to hold then block: gotBlock=%v heldCount=%d", gotBlock, heldCount)
+		t.Fatalf("expected fragmented x.com to hold then block: gotBlock=%v heldCount=%d", gotBlock, heldCount)
 	}
 }
 
@@ -311,6 +311,68 @@ func TestTLSServerHelloAndLoopbackSOCKS5RepliesPass(t *testing.T) {
 	pRev := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 10808, 56201, 1, 4, []byte{0x05, 0x00})
 	if dec := eng.InspectPacket(pRev, true, now); dec.Action != ActionPass {
 		t.Fatalf("reverse loopback flow must pass immediately, got %+v", dec)
+	}
+}
+
+func TestMixedPlatformPathFilterEnforcement(t *testing.T) {
+	pt := NewProcessTable()
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), pt, nil)
+	eng.SetSelfPID(9999)
+	now := time.Now()
+
+	// 1. Traffic destined to local path filter 127.0.22.44 passes immediately
+	hello := buildTestTLSClientHello("www.reddit.com", 20)
+	pLocal := buildIPv4TCPPacket("127.0.0.1", "127.0.22.44", 57000, 443, 1, 1, hello)
+	if dec := eng.InspectPacket(pLocal, true, now); dec.Action != ActionPass {
+		t.Fatalf("traffic to 127.0.22.44 path filter must pass, got %+v", dec)
+	}
+
+	// 2. Direct/proxy bypass attempt from browser PID != 9999 -> BLOCK_MIXED_BYPASS
+	pBypass := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 57001, 10809, 1, 1, hello)
+	dec := eng.InspectPacket(pBypass, true, now)
+	if dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockMixedBypass {
+		t.Fatalf("expected BLOCK_MIXED_BYPASS on proxy bypass, got %+v", dec)
+	}
+
+	// 3. AegisCore selfPID (9999) upstream connection passes untouched
+	tSelf := Tuple{Proto: proto.ProtoTCP, SrcIP: netip.MustParseAddr("10.0.0.2"), DstIP: netip.MustParseAddr("151.101.1.140"), SrcPort: 57002, DstPort: 443}
+	pt.Set(tSelf, 9999)
+	pSelf := buildIPv4TCPPacket("10.0.0.2", "151.101.1.140", 57002, 443, 1, 1, hello)
+	if decSelf := eng.InspectPacket(pSelf, false, now); decSelf.Action != ActionPass {
+		t.Fatalf("selfPID upstream connection must pass, got %+v", decSelf)
+	}
+
+	// 4. DNS A query for www.reddit.com -> forged reply 127.0.22.44
+	var dns []byte
+	dns = binary.BigEndian.AppendUint16(dns, 0x2233)
+	dns = binary.BigEndian.AppendUint16(dns, 0x0100)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+	dns = append(dns, make([]byte, 6)...)
+	dns = append(dns, 3, 'w', 'w', 'w', 6, 'r', 'e', 'd', 'd', 'i', 't', 3, 'c', 'o', 'm', 0)
+	dns = binary.BigEndian.AppendUint16(dns, proto.DNSTypeA)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+
+	s4 := netip.MustParseAddr("10.0.0.2").As4()
+	d4 := netip.MustParseAddr("198.18.0.2").As4()
+	udpPkt := make([]byte, 28+len(dns))
+	udpPkt[0] = 0x45
+	binary.BigEndian.PutUint16(udpPkt[2:4], uint16(len(udpPkt)))
+	udpPkt[8] = 64
+	udpPkt[9] = proto.ProtoUDP
+	copy(udpPkt[12:16], s4[:])
+	copy(udpPkt[16:20], d4[:])
+	binary.BigEndian.PutUint16(udpPkt[20:22], 57100)
+	binary.BigEndian.PutUint16(udpPkt[22:24], 53)
+	binary.BigEndian.PutUint16(udpPkt[24:26], uint16(8+len(dns)))
+	copy(udpPkt[28:], dns)
+
+	decDNS := eng.InspectPacket(udpPkt, false, now)
+	if decDNS.Action != ActionInjectReply || len(decDNS.ReplyPacket) < 4 {
+		t.Fatalf("expected ActionInjectReply 127.0.22.44 for mixed platform DNS, got %+v", decDNS)
+	}
+	n := len(decDNS.ReplyPacket)
+	if decDNS.ReplyPacket[n-4] != 127 || decDNS.ReplyPacket[n-3] != 0 || decDNS.ReplyPacket[n-2] != 22 || decDNS.ReplyPacket[n-1] != 44 {
+		t.Fatalf("expected forged DNS IP 127.0.22.44, got %v", decDNS.ReplyPacket[n-4:n])
 	}
 }
 

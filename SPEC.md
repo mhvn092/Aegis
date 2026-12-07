@@ -30,7 +30,7 @@ AEGIS blocks adult websites and adult-adjacent platforms on this PC. It's built 
 
 ### 1.2 Non-goals (v1)
 - BIOS/UEFI passwords, Secure Boot changes, signed WDAC, custom `.sys` drivers.
-- TLS interception (MITM). AEGIS never decrypts HTTPS, so it **can't see URL paths** and blocks platforms as a whole (see §5.3).
+- TLS interception (MITM) on general web traffic. AEGIS never decrypts YouTube, GitHub, Google, banking, or general HTTPS; a **strictly scoped local Root CA (`127.0.22.44:443`)** mints leaf certificates *exclusively* for Reddit & 4chan so NSFW subforums can be blocked without blocking SFW boards/subreddits (see §5.3).
 - Phones and other devices.
 - VMs that run their own VPN *inside* the guest (accepted residual risk, §7.4).
 
@@ -199,22 +199,21 @@ Explicit lists **always win over** the allowlist. The allowlist only protects ag
 ## 5. Blocklist Categories
 
 ### 5.1 Core adult (compiled in)
-Tube sites and their CDNs (`phncdn.com`, `xvideos-cdn.com`, `xhcdn.com`, `rdtcdn.com`, …), cams, creator platforms (OnlyFans, Fansly, ManyVids, …), hentai and booru sites, leak and aggregator sites (`coomer.*`, `kemono.*`, `thothub.*`, `fapello.*`, `erome.com`, `scrolller.com`, `imagefap.com`, `motherless.com`, `redgifs.com`), escort and hookup directories.
+497,500+ domains compressed (`nsfw_domains.txt.gz` from OISD NSFW + StevenBlack porn-only) plus explicit ThePornDude directories, tubes & CDNs (`phncdn.com`, `xvideos-cdn.com`, `xhcdn.com`, `rdtcdn.com`, `sxyprn.*`, `tblop.com`, …), JAV platforms, cams, creator platforms (OnlyFans, Fansly, ManyVids, …), NSFW AI & undress generators (`civitai.red`, `civitai.com`, `candy.ai`, `janitorai.com`, `chub.ai`, `nudify.*`, `undress.*`, …), hentai and booru sites, leak and aggregator sites (`coomer.*`, `kemono.*`, `thothub.*`, `fapello.*`, `erome.com`, `scrolller.com`, `imagefap.com`, `motherless.com`, `redgifs.com`), escort and hookup directories.
 
-### 5.2 Adjacent platforms (compiled in, permanent)
+### 5.2 Adjacent platforms & mixed-platform path filtering (compiled in)
 
-| Platform | Blocked domains (non-exhaustive) |
-|---|---|
-| **X / Twitter** | `x.com`, `twitter.com`, `t.co`, `twimg.com`, `twitpic.com`; frontends `nitter.*`, `xcancel.com`, `twstalker.com`, `sotwe.com`, known Nitter instances |
-| **Reddit** | `reddit.com`, `redd.it`, `redditmedia.com`, `redditstatic.com`, `reddituploads.com`, `redditblog.com`; frontends `redlib.*`, `libreddit.*`, `teddit.*`, `safereddit.com`, known instances; mirrors `reveddit.com`, `scrolller.com` |
-| **4chan** (incl. /gif/, /b/) | `4chan.org`, `4channel.org`, `4cdn.org`, `4chan.com` |
-| **4chan archives** | `4plebs.org`, `archived.moe`, `desuarchive.org`, `thebarchive.com`, `archiveofsins.com`, `b4k.co`, `b4k.dev`, `warosu.org`, `fireden.net` |
-| **Other imageboards** | `8kun.top`, `8chan.moe`, `7chan.org`, `2chan.net`, `endchan.net`, `kohlchan.net`, `lainchan.org` |
-| **Tumblr** | `tumblr.com` (incl. `*.media.tumblr.com`) |
-| **Pixiv** | `pixiv.net`, `pximg.net` |
+| Platform | Scope | Handling |
+|---|---|---|
+| **X / Twitter** | Whole platform | `x.com`, `twitter.com`, `t.co`, `twimg.com`, `twitpic.com`; frontends `nitter.*`, `xcancel.com`, `twstalker.com`, `sotwe.com` |
+| **Reddit (NSFW subforums only)** | Targeted HTTPS path filter (`127.0.22.44`) | SFW subreddits (`/r/programming`, `/r/earthporn`, …) allowed; `/over18`, NSFW subreddit list + keywords, `over18=1` cookies, and `over18:true` responses blocked. Unfiltered mirrors (`redlib.*`, `libreddit.*`, `teddit.*`, `safereddit.com`, `reveddit.com`, `scrolller.com`) remain blocked whole-domain. |
+| **4chan (NSFW boards only)** | Targeted HTTPS path filter (`127.0.22.44`) | SFW boards (`/g/`, `/fit/`, `/v/`, `/sci/`, …) allowed; NSFW boards (`/b/`, `/gif/`, `/s/`, `/hc/`, `/hm/`, `/h/`, `/e/`, `/u/`, `/d/`, `/y/`, `/t/`, `/hr/`, `/r/`, `/aco/`, `/soc/`, `/trash/`, `/bant/`) blocked on `4chan.org`, `4channel.org`, and `4cdn.org`. |
+| **4chan archives** | Whole platform | `4plebs.org`, `archived.moe`, `desuarchive.org`, `thebarchive.com`, `archiveofsins.com`, `b4k.co`, `b4k.dev`, `warosu.org`, `fireden.net` |
+| **Other imageboards** | Whole platform | `8kun.top`, `8chan.moe`, `7chan.org`, `2chan.net`, `endchan.net`, `kohlchan.net`, `lainchan.org` |
+| **Tumblr & Pixiv** | Whole platform | `tumblr.com` (`*.media.tumblr.com`), `pixiv.net`, `pximg.net` |
 
-### 5.3 Why whole platforms
-HTTPS hides URL paths (`/r/<sub>`, `/gif/`) and media CDNs are shared across SFW and NSFW content. Without TLS interception, **the only reliable block is the whole platform**.
+### 5.3 Targeted Mixed-Platform Path Filter (`127.0.22.44`)
+To allow SFW Reddit & 4chan without allowing `/gif/`, `/b/`, or NSFW subreddits, `AegisCore` runs a targeted local HTTPS reverse proxy on `127.0.22.44:443` backed by a local ECDSA Root CA (`CN=AEGIS Mixed-Platform Path Filter CA`). `CA.GetCertificate` strictly refuses every hostname outside `MixedPlatformSuffixes` (`reddit.com`, `4chan.org`, `4channel.org`, `4cdn.org`)—YouTube, GitHub, Google, and all other sites are never intercepted. DNS/hosts/`ProxyOverride` route mixed platforms to `127.0.22.44`, and WinDivert blocks (`BLOCK_MIXED_BYPASS`) any direct or loopback-proxy attempt by non-`AegisCore` processes to reach Reddit/4chan outside `127.0.22.44`. Other platforms without a path filter (X, Tumblr, Pixiv, 4chan archives) remain blocked whole-domain.
 
 ### 5.4 Not blocked by default (addable with `aegis block`)
 Bluesky, Telegram Web, Discord, Instagram, DeviantArt, Imgur.

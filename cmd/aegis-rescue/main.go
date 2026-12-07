@@ -14,6 +14,7 @@ import (
 	"aegis/internal/guard"
 	"aegis/internal/ipc"
 	"aegis/internal/lists"
+	"aegis/internal/pathfilter"
 	"aegis/internal/recovery"
 	"aegis/internal/store"
 	"aegis/internal/wfp"
@@ -96,7 +97,9 @@ func main() {
 		_ = guard.StopAndDeleteService(guard.ServiceCore)
 		_ = guard.StopAndDeleteService(guard.ServiceWinDivert)
 		_ = guard.SyncHostsSection("", nil, false)
+		_ = guard.SyncProxyBypassForMixedPlatforms(false)
 		_ = guard.ApplyBrowserPolicies(false, false)
+		_ = pathfilter.UninstallRootCA()
 		_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
 		_ = registry.DeleteKey(registry.LOCAL_MACHINE, store.RegBasePath)
 		_ = os.RemoveAll(store.DefaultInstallDir)

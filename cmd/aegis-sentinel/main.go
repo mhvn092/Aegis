@@ -370,6 +370,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			ctrl.SetMode(store.ModeNormal)
 			syncWFPForMode(store.ModeNormal)
 			_ = guard.SyncHostsSection("", rulesDB.UserBlocks, true)
+			_ = guard.SyncProxyBypassForMixedPlatforms(true)
 			_ = guard.ApplyBrowserPolicies(true, odyMgr.State().LockBrowserProxy)
 			return ipc.Response{OK: true, Message: "enforcement active (7-day burn-in started)"}
 
@@ -393,6 +394,9 @@ func (ss *sentinelService) run(ctx context.Context) {
 			}
 			ctrl.SetMode(store.ModeMaintenance)
 			syncWFPForMode(store.ModeMaintenance)
+			_ = guard.SyncHostsSection("", nil, false)
+			_ = guard.SyncProxyBypassForMixedPlatforms(false)
+			_ = guard.ApplyBrowserPolicies(false, false)
 			_ = guard.HardenServiceDACL(guard.ServiceCore, true)
 			_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
 			return ipc.Response{OK: true, Message: "system UNSEALED; you may now run uninstall"}
@@ -429,6 +433,9 @@ func (ss *sentinelService) run(ctx context.Context) {
 			})
 			ctrl.SetMode(store.ModeMaintenance)
 			syncWFPForMode(store.ModeMaintenance)
+			_ = guard.SyncHostsSection("", nil, false)
+			_ = guard.SyncProxyBypassForMixedPlatforms(false)
+			_ = guard.ApplyBrowserPolicies(false, false)
 			return ipc.Response{OK: true, Message: "2h maintenance pause active"}
 
 		default:
@@ -545,6 +552,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			verifyAndRepairAssets()
 			enforceDefense := curSt.NetMode == store.ModeNormal || curSt.NetMode == store.ModeRecovering || curSt.NetMode == store.ModeLimp
 			_ = guard.SyncHostsSection("", rulesDB.UserBlocks, enforceDefense)
+			_ = guard.SyncProxyBypassForMixedPlatforms(enforceDefense)
 			_ = guard.ApplyBrowserPolicies(enforceDefense, curSt.LockBrowserProxy)
 			if enforceDefense && curSt.UnsealState != store.UnsealUnsealed {
 				_ = guard.HardenServiceDACL(guard.ServiceCore, false)

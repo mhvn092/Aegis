@@ -2,6 +2,7 @@ package flow
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -10,6 +11,11 @@ import (
 	"aegis/internal/classify"
 	"aegis/internal/lists"
 	"aegis/internal/proto"
+)
+
+var (
+	mixedFilterIP      = netip.MustParseAddr("127.0.22.44")
+	mixedFilterIP4Byte = net.IPv4(127, 0, 22, 44)
 )
 
 const (
@@ -124,6 +130,7 @@ type Engine struct {
 	procTable     *ProcessTable
 	trustedCheck  func(pid uint32) bool
 	observeOnly   bool
+	selfPID       uint32
 
 	mu      sync.Mutex
 	flows   map[Tuple]*tcpFlow
@@ -142,6 +149,35 @@ func NewEngine(c *classify.Classifier, pt *ProcessTable, trustedCheck func(pid u
 		flows:        make(map[Tuple]*tcpFlow),
 		logs:         make([]LogEntry, 0, 512),
 	}
+}
+
+func (e *Engine) SetSelfPID(pid uint32) {
+	e.mu.Lock()
+	e.selfPID = pid
+	e.mu.Unlock()
+}
+
+func (e *Engine) RecordExternalEvent(domain, path, reason string, blocked, observed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	target := domain
+	if path != "" && path != "/" {
+		target = domain + path
+	}
+	v := "ALLOW_PATH"
+	if blocked {
+		v = "BLOCK_PATH"
+	}
+	e.recordLog(LogEntry{
+		Timestamp: time.Now(),
+		Domain:    target,
+		Verdict:   v,
+		Reason:    reason,
+		Path:      "PF",
+		ProcessID: e.selfPID,
+		Blocked:   blocked,
+		Observed:  observed,
+	})
 }
 
 func (e *Engine) SetObserveOnly(v bool) {
@@ -223,6 +259,13 @@ func (e *Engine) InspectPacket(raw []byte, isLoopback bool, now time.Time) Decis
 		pid = e.procTable.Lookup(tuple)
 	}
 
+	e.mu.Lock()
+	selfPID := e.selfPID
+	e.mu.Unlock()
+	if (selfPID != 0 && pid == selfPID) || pkt.DstIP == mixedFilterIP {
+		return Decision{Action: ActionPass, ProcessID: pid, Path: "PF"}
+	}
+
 	pathLabel := "A"
 	if isLoopback {
 		pathLabel = "C"
@@ -272,6 +315,23 @@ func (e *Engine) inspectUDP(pkt proto.PacketInfo, pid uint32, isLoopback bool, p
 				}
 			}
 			return Decision{Action: ActionBlockDrop, Domain: res.Normalized, Verdict: res.Verdict, Reason: res.Reason, ProcessID: pid, Path: pathLabel}
+		}
+
+		// Redirect mixed-platform DNS (Reddit & 4chan) to local path filter 127.0.22.44
+		if e.classifier.IsMixedPlatform(q.QName) {
+			if q.QType == proto.DNSTypeA {
+				if dnsResp, err := proto.ForgeDNSReply(q, false, proto.DNSRCodeNoError, mixedFilterIP4Byte, nil); err == nil {
+					if udpPkt, err := proto.BuildUDPReply(pkt, dnsResp); err == nil {
+						return Decision{Action: ActionInjectReply, ReplyPacket: udpPkt, Domain: res.Normalized, Verdict: res.Verdict, Reason: "route mixed platform to path filter", ProcessID: pid, Path: pathLabel}
+					}
+				}
+			} else if q.QType == proto.DNSTypeAAAA {
+				if dnsResp, err := proto.ForgeDNSReply(q, false, proto.DNSRCodeNoError, nil, nil); err == nil {
+					if udpPkt, err := proto.BuildUDPReply(pkt, dnsResp); err == nil {
+						return Decision{Action: ActionInjectReply, ReplyPacket: udpPkt, Domain: res.Normalized, Verdict: res.Verdict, Reason: "suppress mixed platform IPv6", ProcessID: pid, Path: pathLabel}
+					}
+				}
+			}
 		}
 
 		// TYPE 65 (HTTPS) / TYPE 64 (SVCB) stripping for non-protected domains (§3.5)
@@ -545,6 +605,9 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 			if cRes.Verdict.IsBlocked() {
 				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
 			}
+			if !obs && e.classifier.IsMixedPlatform(cRes.Normalized) && pkt.DstIP != mixedFilterIP {
+				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, lists.VerdictBlockMixedBypass, "direct/proxy bypass of mixed-platform path filter", pathLabel, now)
+			}
 			f.state = StateAllowed
 			return e.allowFlowLocked(f, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
 
@@ -565,6 +628,9 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 			cRes := e.classifier.Classify(httpReq.Host)
 			if cRes.Verdict.IsBlocked() {
 				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
+			}
+			if !obs && e.classifier.IsMixedPlatform(cRes.Normalized) && pkt.DstIP != mixedFilterIP {
+				return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, lists.VerdictBlockMixedBypass, "http proxy bypass of mixed-platform path filter", pathLabel, now)
 			}
 			if httpReq.Method == "CONNECT" {
 				// Chain into inner TLS ClientHello after CONNECT headers (§3.3)
@@ -638,6 +704,9 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 				cRes := e.classifier.Classify(s5Req.Host)
 				if cRes.Verdict.IsBlocked() {
 					return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, cRes.Verdict, cRes.Reason, pathLabel, now)
+				}
+				if !obs && e.classifier.IsMixedPlatform(cRes.Normalized) && pkt.DstIP != mixedFilterIP {
+					return e.blockFlowLocked(f, pkt, obs, cRes.Normalized, lists.VerdictBlockMixedBypass, "socks5 bypass of mixed-platform path filter", pathLabel, now)
 				}
 			}
 			// Chain to inner TLS ClientHello (especially critical for FakeIP ATYP 0x01/0x04) (§3.3)

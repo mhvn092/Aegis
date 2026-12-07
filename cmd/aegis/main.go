@@ -14,6 +14,7 @@ import (
 	"aegis/internal/ipc"
 	"aegis/internal/lists"
 	"aegis/internal/odysseus"
+	"aegis/internal/pathfilter"
 	"aegis/internal/store"
 	"aegis/internal/wfp"
 	"golang.org/x/sys/windows/registry"
@@ -66,16 +67,27 @@ func main() {
 
 	case "test":
 		if len(os.Args) < 3 {
-			fatalf("usage: aegis test <domain>")
+			fatalf("usage: aegis test [--offline] <domain>")
 		}
-		resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "test", Domain: os.Args[2]}, 3*time.Second)
-		if err == nil && resp.OK {
-			fmt.Printf("%s -> %s (%s)\n", resp.Message, resp.Verdict, resp.Reason)
-			return
+		offline := false
+		domainArg := os.Args[2]
+		if domainArg == "--offline" {
+			if len(os.Args) < 4 {
+				fatalf("usage: aegis test [--offline] <domain>")
+			}
+			offline = true
+			domainArg = os.Args[3]
 		}
-		// Local offline fallback if service not running
+		if !offline {
+			resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "test", Domain: domainArg}, 3*time.Second)
+			if err == nil && resp.OK {
+				fmt.Printf("%s -> %s (%s)\n", resp.Message, resp.Verdict, resp.Reason)
+				return
+			}
+		}
+		// Local offline classifier
 		c := classify.NewClassifier(nil, nil, nil)
-		res := c.Classify(os.Args[2])
+		res := c.Classify(domainArg)
 		fmt.Printf("%s -> %s (%s) [offline]\n", res.Normalized, res.Verdict, res.Reason)
 
 	case "log":
@@ -176,7 +188,9 @@ func main() {
 		}
 		_ = wfp.RemoveAllAegisObjects()
 		_ = guard.SyncHostsSection("", nil, false)
+		_ = guard.SyncProxyBypassForMixedPlatforms(false)
 		_ = guard.ApplyBrowserPolicies(false, false)
+		_ = pathfilter.UninstallRootCA()
 		fmt.Println("Cleaned WFP filters, hosts section, and browser policies.")
 
 	default:
@@ -243,12 +257,16 @@ func runVPNCheck() {
 	}
 
 	c := classify.NewClassifier(nil, nil, nil)
-	for _, d := range []string{"youtube.com", "rr1---sn-test.googlevideo.com", "pornhub.com", "x.com", "reddit.com", "4chan.org"} {
+	for _, d := range []string{"youtube.com", "rr1---sn-test.googlevideo.com", "pornhub.com", "civitai.red", "x.com", "reddit.com", "4chan.org"} {
 		res := c.Classify(d)
-		fmt.Printf("  [Classifier] %-30s -> %s\n", d, res.Verdict)
+		extra := ""
+		if c.IsMixedPlatform(d) {
+			extra = " [MIXED_PATH_FILTER]"
+		}
+		fmt.Printf("  [Classifier] %-30s -> %s%s\n", d, res.Verdict, extra)
 	}
-	if !c.Classify("youtube.com").Verdict.IsBlocked() && c.Classify("4chan.org").Verdict == lists.VerdictBlockPlatform {
-		fmt.Println("  [Result] YouTube allowlist & adult/platform enforcement verified.")
+	if !c.Classify("youtube.com").Verdict.IsBlocked() && c.Classify("x.com").Verdict == lists.VerdictBlockPlatform && c.IsMixedPlatform("4chan.org") {
+		fmt.Println("  [Result] YouTube allowlist, adult/platform blocks & Reddit/4chan path filter verified.")
 	}
 }
 

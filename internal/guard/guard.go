@@ -158,6 +158,20 @@ func SyncHostsSection(hostsPath string, extraDomains []string, enable bool) erro
 	seen := make(map[string]struct{})
 	var lines []string
 	lines = append(lines, HostsBeginMarker)
+
+	// Mixed-platform hosts route to local HTTPS path filter (127.0.22.44)
+	for _, d := range lists.MixedPlatformHosts {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			continue
+		}
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		seen[d] = struct{}{}
+		lines = append(lines, "127.0.22.44 "+d)
+	}
+
 	add := func(d string) {
 		d = strings.ToLower(strings.TrimSpace(d))
 		if d == "" {
@@ -271,11 +285,16 @@ func applyFirefoxPolicies(enable bool) {
 	regPath := `SOFTWARE\Policies\Mozilla\Firefox`
 	if !enable {
 		_ = registry.DeleteKey(registry.LOCAL_MACHINE, regPath+`\DNSOverHTTPS`)
+		_ = registry.DeleteKey(registry.LOCAL_MACHINE, regPath+`\Certificates`)
 		_ = registry.DeleteKey(registry.LOCAL_MACHINE, regPath)
 	} else {
 		if k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, regPath+`\DNSOverHTTPS`, registry.SET_VALUE); err == nil {
 			_ = k.SetDWordValue("Enabled", 0)
 			_ = k.SetDWordValue("Locked", 1)
+			_ = k.Close()
+		}
+		if k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, regPath+`\Certificates`, registry.SET_VALUE); err == nil {
+			_ = k.SetDWordValue("ImportEnterpriseRoots", 1)
 			_ = k.Close()
 		}
 	}
@@ -302,6 +321,9 @@ func applyFirefoxPolicies(enable bool) {
 					"Enabled": false,
 					"Locked":  true,
 				},
+				"Certificates": map[string]any{
+					"ImportEnterpriseRoots": true,
+				},
 				"Preferences": map[string]any{
 					"network.dns.echconfig.enabled": map[string]any{"Value": false, "Status": "locked"},
 					"network.http.http3.enable":     map[string]any{"Value": false, "Status": "locked"},
@@ -312,4 +334,68 @@ func applyFirefoxPolicies(enable bool) {
 			_ = os.WriteFile(pFile, b, 0644)
 		}
 	}
+}
+
+var mixedProxyBypassTokens = []string{
+	"reddit.com", "*.reddit.com",
+	"4chan.org", "*.4chan.org",
+	"4channel.org", "*.4channel.org",
+	"4cdn.org", "*.4cdn.org",
+}
+
+// SyncProxyBypassForMixedPlatforms adds/removes Reddit & 4chan from active user ProxyOverride
+// lists so browsers route them directly to 127.0.22.44 instead of through an upstream loopback proxy.
+func SyncProxyBypassForMixedPlatforms(enable bool) error {
+	sids, err := registry.USERS.ReadSubKeyNames(0)
+	if err != nil {
+		return err
+	}
+	for _, sid := range sids {
+		if sid == ".DEFAULT" || len(sid) < 8 || strings.HasSuffix(sid, "_Classes") {
+			continue
+		}
+		sub := sid + `\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+		k, err := registry.OpenKey(registry.USERS, sub, registry.QUERY_VALUE|registry.SET_VALUE)
+		if err != nil {
+			continue
+		}
+		cur, _, _ := k.GetStringValue("ProxyOverride")
+		updated := updateProxyOverride(cur, enable)
+		if updated != cur {
+			_ = k.SetStringValue("ProxyOverride", updated)
+		}
+		_ = k.Close()
+	}
+	return nil
+}
+
+func updateProxyOverride(cur string, enable bool) string {
+	tokenSet := make(map[string]bool, len(mixedProxyBypassTokens))
+	for _, tok := range mixedProxyBypassTokens {
+		tokenSet[tok] = true
+	}
+	var kept []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(cur, ";") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		low := strings.ToLower(p)
+		if tokenSet[low] {
+			continue
+		}
+		if !seen[low] {
+			seen[low] = true
+			kept = append(kept, p)
+		}
+	}
+	if enable {
+		for _, tok := range mixedProxyBypassTokens {
+			if !seen[tok] {
+				kept = append(kept, tok)
+			}
+		}
+	}
+	return strings.Join(kept, ";")
 }

@@ -1,5 +1,38 @@
 package lists
 
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	_ "embed"
+	"strings"
+)
+
+//go:embed nsfw_domains.txt.gz
+var EmbeddedNSFWGzip []byte
+
+// LoadEmbeddedNSFW decompresses the compiled-in ~497k NSFW domain dataset.
+func LoadEmbeddedNSFW() []string {
+	if len(EmbeddedNSFWGzip) == 0 {
+		return nil
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(EmbeddedNSFWGzip))
+	if err != nil {
+		return nil
+	}
+	defer gz.Close()
+
+	out := make([]string, 0, 500000)
+	sc := bufio.NewScanner(gz)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 // Verdict represents the outcome of classifying a normalized domain or SNI.
 type Verdict uint8
 
@@ -14,6 +47,7 @@ const (
 	VerdictBlockSync
 	VerdictBlockECH
 	VerdictBlockMalformed
+	VerdictBlockMixedBypass
 )
 
 func (v Verdict) IsBlocked() bool {
@@ -25,7 +59,8 @@ func (v Verdict) IsBlocked() bool {
 		VerdictBlockHeuristic,
 		VerdictBlockSync,
 		VerdictBlockECH,
-		VerdictBlockMalformed:
+		VerdictBlockMalformed,
+		VerdictBlockMixedBypass:
 		return true
 	default:
 		return false
@@ -58,6 +93,8 @@ func (v Verdict) String() string {
 		return "BLOCK_ECH"
 	case VerdictBlockMalformed:
 		return "BLOCK_MALFORMED"
+	case VerdictBlockMixedBypass:
+		return "BLOCK_MIXED_BYPASS"
 	default:
 		return "UNKNOWN"
 	}
@@ -171,11 +208,66 @@ var CoreAdultDomains = []string{
 	"skipthegames.com", "listcrawler.eu", "tryst.link", "eros.com",
 	"slixa.com", "leolist.cc", "megapersonals.eu", "bedpage.com",
 
+	// ThePornDude directories, alt tubes, JAV, hentai/comics & forums
+	"theporndude.com", "porndude.com", "porngeek.com", "tblop.com", "thebestfetishsites.com",
+	"sxyprn.com", "sxyprn.net", "noodlemagazine.com", "anysex.com", "fapvid.com", "kaotic.com",
+	"javguru.com", "jav.guru", "javcl.com", "av01.tv", "hpjav.tv", "netflav.com",
+	"javgg.net", "javtrailers.com", "r18.com", "dmm.co.jp", "fanza.co.jp", "fc2.com",
+	"nutaku.net", "ero-labs.com", "8muses.com", "multporn.net", "allporncomic.com",
+	"hdporncomics.com", "readhentai.me", "sukebei.nyaa.si",
+	"leakedzone.com", "nudostar.com", "nsfw247.to", "planetsuzy.org", "pornbb.org", "vipergirls.to",
+	"yespornplease.sx", "watchporn.to", "fullporner.com", "goodporn.to", "trendyporn.com",
+	"zbporn.com", "porndig.com", "pornhd.com", "pornhd3x.tv", "iceporncasting.net",
+
+	// AI NSFW / Image / Chat / Undress platforms
+	"civitai.red", "civitai.com", "pornpen.ai", "pornworks.ai", "porngen.art",
+	"createporn.com", "make.porn", "soulgen.ai", "soulgen.net", "candy.ai",
+	"crushon.ai", "spicychat.ai", "janitorai.com", "chub.ai", "kupid.ai",
+	"dreamgf.ai", "seduced.ai", "unstable.ai", "promptchan.ai", "muah.ai",
+	"ourdream.ai", "swipey.ai", "nectar.ai", "darlink.ai", "secrets.ai",
+	"erogen.ai", "icegirls.ai", "girlfriendgpt.ai", "nudify.online", "undress.love",
+	"undress.app", "clothoff.io", "deepnude.cc", "deep-nude.ai", "pornjoy.ai",
+	"pornx.ai", "aihentai.co", "hentai.ai", "waifu.ai", "yodayo.com",
+	"moescape.ai", "pixai.art", "tensor.art", "seaart.ai", "spicyai.com",
+	"girlfriend.ai", "lusty.ai", "fap.ai", "nudiva.ai", "undressly.com", "xmode.ai",
+
 	// In-browser VPNs
 	"sec-tunnel.com",
 }
 
-// PlatformDomains are adult-adjacent platforms blocked permanently per §5.2.
+// MixedPlatformSuffixes are routed through the local HTTPS path filter (127.0.22.44)
+// so SFW subreddits/boards work while NSFW subforums are blocked.
+var MixedPlatformSuffixes = []string{
+	"reddit.com",
+	"4chan.org",
+	"4channel.org",
+	"4cdn.org",
+}
+
+// MixedPlatformHosts are mapped to 127.0.22.44 in the hosts file when enforcing.
+var MixedPlatformHosts = []string{
+	"reddit.com",
+	"www.reddit.com",
+	"old.reddit.com",
+	"sh.reddit.com",
+	"new.reddit.com",
+	"oauth.reddit.com",
+	"gql.reddit.com",
+	"gql-fed.reddit.com",
+	"gateway.reddit.com",
+	"4chan.org",
+	"www.4chan.org",
+	"boards.4chan.org",
+	"4channel.org",
+	"www.4channel.org",
+	"boards.4channel.org",
+	"a.4cdn.org",
+	"i.4cdn.org",
+	"s.4cdn.org",
+	"is2.4chan.org",
+}
+
+// PlatformDomains are adult-adjacent platforms blocked whole-domain permanently per §5.2.
 var PlatformDomains = []string{
 	// X / Twitter
 	"x.com",
@@ -199,25 +291,13 @@ var PlatformDomains = []string{
 	"nitter.it",
 	"nitter.nl",
 
-	// Reddit
-	"reddit.com",
-	"redd.it",
-	"redditmedia.com",
-	"redditstatic.com",
-	"reddituploads.com",
-	"redditblog.com",
+	// Unfiltered Reddit third-party mirrors/frontends remain blocked
 	"safereddit.com",
 	"reveddit.com",
 	"redlib.catsarch.com",
 	"redlib.perennialte.ch",
 	"libreddit.kavin.rocks",
 	"teddit.net",
-
-	// 4chan (including /gif/, /b/, etc.)
-	"4chan.org",
-	"4channel.org",
-	"4cdn.org",
-	"4chan.com",
 
 	// 4chan archives
 	"4plebs.org",
@@ -264,6 +344,9 @@ var HighConfidenceRoots = []string{
 	"myfreecams", "streamate", "hqporner", "javhd", "missav",
 	"simpcity", "youjizz", "tnaflix", "empflix", "cliphunter",
 	"imagefap", "erome", "bunkr", "tube8", "daftsex",
+	"nudify", "undress", "deepnude", "civitai", "porndude",
+	"sxyprn", "javguru", "fapvid", "pornpen", "pornworks",
+	"porngen", "pornjoy", "pornx", "erogen", "nudostar", "leakedzone",
 }
 
 // WeakTokens only trigger a block when >= 2 distinct tokens appear across non-excluded labels (§4.4).

@@ -21,6 +21,7 @@ import (
 	"aegis/internal/flow"
 	"aegis/internal/guard"
 	"aegis/internal/ipc"
+	"aegis/internal/pathfilter"
 	"aegis/internal/store"
 	"aegis/internal/wfp"
 	"aegis/internal/windivert"
@@ -143,6 +144,7 @@ func (cs *coreService) run(ctx context.Context) {
 	}
 
 	engine := flow.NewEngine(classifier, procTable, isTrustedPID)
+	engine.SetSelfPID(uint32(os.Getpid()))
 	engine.SetObserveOnly(st.NetMode == store.ModeObserve)
 
 	// Hold exclusive read locks on sibling and WinDivert files (§6.3)
@@ -166,6 +168,8 @@ func (cs *coreService) run(ctx context.Context) {
 	var hNet *windivert.Handle
 	var hFlow *windivert.Handle
 	var pktLoopCancel context.CancelFunc
+	var pfServer *pathfilter.Server
+	var caInstalled bool
 
 	var lastDriverErrMu sync.Mutex
 	var lastDriverErr string
@@ -207,6 +211,29 @@ func (cs *coreService) run(ctx context.Context) {
 		} else if dynWFP != nil {
 			_ = dynWFP.Close()
 			dynWFP = nil
+		}
+
+		// Manage targeted local HTTPS path filter for mixed platforms (Reddit & 4chan)
+		needPathFilter := newMode == store.ModeNormal || newMode == store.ModeRecovering
+		if needPathFilter && pfServer == nil {
+			if ca, err := pathfilter.LoadOrCreateCA(cs.dataDir, classifier.IsMixedPlatform); err == nil {
+				if !caInstalled {
+					if err := ca.InstallRootCA(); err == nil {
+						caInstalled = true
+					}
+				}
+				srv := pathfilter.NewServer(ca, classifier.IsMixedPlatform, func(domain, reqPath string, blocked bool, reason string) {
+					engine.RecordExternalEvent(domain, reqPath, reason, blocked, false)
+				})
+				if err := srv.Start(); err != nil {
+					log.Printf("pathfilter.Start error: %v", err)
+				} else {
+					pfServer = srv
+				}
+			}
+		} else if !needPathFilter && pfServer != nil {
+			pfServer.Stop()
+			pfServer = nil
 		}
 
 		// Manage WinDivert handles (restart if switching OBSERVE <-> NORMAL)
@@ -268,6 +295,9 @@ func (cs *coreService) run(ctx context.Context) {
 		case <-ctx.Done():
 			if pktLoopCancel != nil {
 				pktLoopCancel()
+			}
+			if pfServer != nil {
+				pfServer.Stop()
 			}
 			if hNet != nil {
 				_ = hNet.Close()
