@@ -107,19 +107,26 @@ func EnsureWinDivertServiceEnabled(sysPath string) error {
 	if err != nil {
 		return err
 	}
-	needUpdate := cfg.StartType == mgr.StartDisabled
+	var binPtr *uint16
 	if sysPath != "" {
 		wantKernelPath := `\??\` + sysPath
 		if !strings.EqualFold(cfg.BinaryPathName, wantKernelPath) && !strings.EqualFold(cfg.BinaryPathName, sysPath) {
-			cfg.BinaryPathName = wantKernelPath
-			needUpdate = true
+			binPtr, _ = windows.UTF16PtrFromString(wantKernelPath)
 		}
 	}
-	if needUpdate {
-		if cfg.StartType == mgr.StartDisabled {
-			cfg.StartType = mgr.StartManual
-		}
-		return s.UpdateConfig(cfg)
+	startType := uint32(windows.SERVICE_NO_CHANGE)
+	if cfg.StartType == mgr.StartDisabled {
+		startType = windows.SERVICE_DEMAND_START
+	}
+	if startType != windows.SERVICE_NO_CHANGE || binPtr != nil {
+		return windows.ChangeServiceConfig(
+			s.Handle,
+			windows.SERVICE_NO_CHANGE,
+			startType,
+			windows.SERVICE_NO_CHANGE,
+			binPtr,
+			nil, nil, nil, nil, nil, nil,
+		)
 	}
 	return nil
 }

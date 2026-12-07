@@ -11,7 +11,7 @@ if (-not (Test-Path (Join-Path $DistDir "AegisCore.exe"))) {
 
 if (Test-Path $AegisExe) {
     $statusOut = & $AegisExe status 2>$null | Out-String
-    if ($statusOut -and ($statusOut -notmatch "Network Mode\s*:\s*OBSERVE") -and ($statusOut -notmatch "Unseal State\s*:\s*UNSEALED")) {
+    if ($statusOut -and ($statusOut -notmatch "Network Mode\s*:\s*(OBSERVE|MAINTENANCE)") -and ($statusOut -notmatch "Unseal State\s*:\s*UNSEALED")) {
         throw "AEGIS is currently enforced & SEALED. Unseal or use aegis-rescue.exe before updating."
     }
 }
