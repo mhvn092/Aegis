@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,12 +28,18 @@ const ListenIP = "127.0.22.44"
 type EventFunc func(domain, path string, blocked bool, reason string)
 type SocketTrackerFunc func(protoNum uint8, localAddr net.Addr, add bool)
 
+type dnsCacheEntry struct {
+	ip      net.IP
+	expires time.Time
+}
+
 type Server struct {
 	ca          *CA
 	isMixed     func(string) bool
 	onEvent     EventFunc
 	mu          sync.Mutex
 	trackSocket SocketTrackerFunc
+	dnsCache    map[string]dnsCacheEntry
 	srvTLS      *http.Server
 	srvHTTP     *http.Server
 	lnTLS       net.Listener
@@ -87,35 +96,37 @@ func (s *Server) wrapTrackedConn(protoNum uint8, c net.Conn) net.Conn {
 
 func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 	s := &Server{
-		ca:      ca,
-		isMixed: isMixed,
-		onEvent: onEvent,
+		ca:       ca,
+		isMixed:  isMixed,
+		onEvent:  onEvent,
+		dnsCache: make(map[string]dnsCacheEntry),
 	}
 
-	// Custom upstream transport: uses system loopback proxy if active, OR resolves directly via
-	// public DNS (1.1.1.1:53 / 8.8.8.8:53) so we NEVER loop back into hosts 127.0.22.44.
-	directResolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			c, err := d.DialContext(ctx, "udp", "1.1.1.1:53")
-			if err != nil {
-				c, err = d.DialContext(ctx, "udp", "8.8.8.8:53")
-			}
-			if err != nil {
-				return nil, err
-			}
-			return s.wrapTrackedConn(proto.ProtoUDP, c), nil
-		},
-	}
 	directDialer := &net.Dialer{
-		Timeout:  10 * time.Second,
-		Resolver: directResolver,
+		Timeout: 10 * time.Second,
 	}
 
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			c, err := directDialer.DialContext(ctx, network, address)
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if host == ListenIP {
+				return nil, fmt.Errorf("refusing self-dial to %s", address)
+			}
+			dialTarget := address
+			if ip := net.ParseIP(host); ip == nil {
+				resolved, err := s.resolvePublicIPv4(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				if resolved.IsLoopback() || resolved.IsUnspecified() {
+					return nil, fmt.Errorf("refusing loopback resolution %s -> %s", host, resolved)
+				}
+				dialTarget = net.JoinHostPort(resolved.String(), port)
+			}
+			c, err := directDialer.DialContext(ctx, network, dialTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -135,6 +146,7 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = host
 			pr.Out.Host = host
+			pr.Out.Header.Set("X-Aegis-Hop", "1")
 			if isRedditHost(host) {
 				SanitizeRedditRequest(pr.Out)
 			}
@@ -287,6 +299,10 @@ func (s *Server) Stop() {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Aegis-Hop") != "" {
+		http.Error(w, "AEGIS proxy loop detected", http.StatusLoopDetected)
+		return
+	}
 	host := stripPort(r.Host)
 	if s.isMixed == nil || !s.isMixed(host) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
@@ -354,4 +370,144 @@ func writeBlockPage(w http.ResponseWriter, host, path, reason string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write([]byte(body))
+}
+
+// resolvePublicIPv4 resolves host over raw UDP DNS directly to 1.1.1.1 / 8.8.8.8,
+// completely bypassing Windows hosts (which points Reddit/4chan at 127.0.22.44).
+func (s *Server) resolvePublicIPv4(ctx context.Context, host string) (net.IP, error) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	now := time.Now()
+	s.mu.Lock()
+	if ent, ok := s.dnsCache[key]; ok && now.Before(ent.expires) {
+		s.mu.Unlock()
+		return ent.ip, nil
+	}
+	s.mu.Unlock()
+
+	query, err := buildDNSAQuery(key)
+	if err != nil {
+		return nil, err
+	}
+
+	var lastErr error
+	for _, ns := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+		d := net.Dialer{Timeout: 3 * time.Second}
+		rawConn, err := d.DialContext(ctx, "udp", ns)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		c := s.wrapTrackedConn(proto.ProtoUDP, rawConn)
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := c.Write(query); err != nil {
+			lastErr = err
+			_ = c.Close()
+			continue
+		}
+		buf := make([]byte, 1500)
+		n, err := c.Read(buf)
+		_ = c.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ip, err := parseDNSAResponse(buf[:n])
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s.mu.Lock()
+		s.dnsCache[key] = dnsCacheEntry{ip: ip, expires: time.Now().Add(60 * time.Second)}
+		s.mu.Unlock()
+		return ip, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("public dns lookup failed")
+	}
+	return nil, lastErr
+}
+
+func buildDNSAQuery(host string) ([]byte, error) {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if host == "" {
+		return nil, errors.New("empty hostname")
+	}
+	var id [2]byte
+	_, _ = rand.Read(id[:])
+
+	var q []byte
+	q = append(q, id[0], id[1])
+	q = binary.BigEndian.AppendUint16(q, 0x0100) // RD=1
+	q = binary.BigEndian.AppendUint16(q, 1)      // QDCOUNT=1
+	q = append(q, 0, 0, 0, 0, 0, 0)              // AN/NS/AR
+	for _, lbl := range strings.Split(host, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return nil, fmt.Errorf("invalid dns label in %q", host)
+		}
+		q = append(q, byte(len(lbl)))
+		q = append(q, lbl...)
+	}
+	q = append(q, 0)
+	q = binary.BigEndian.AppendUint16(q, proto.DNSTypeA)
+	q = binary.BigEndian.AppendUint16(q, 1) // IN
+	return q, nil
+}
+
+func parseDNSAResponse(resp []byte) (net.IP, error) {
+	if len(resp) < 12 {
+		return nil, errors.New("short dns response")
+	}
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	if anCount == 0 {
+		return nil, errors.New("no dns answers")
+	}
+
+	pos := 12
+	for i := 0; i < qdCount; i++ {
+		next, err := skipDNSName(resp, pos)
+		if err != nil || next+4 > len(resp) {
+			return nil, errors.New("malformed dns question")
+		}
+		pos = next + 4
+	}
+
+	for i := 0; i < anCount && pos < len(resp); i++ {
+		next, err := skipDNSName(resp, pos)
+		if err != nil || next+10 > len(resp) {
+			break
+		}
+		pos = next
+		rrType := binary.BigEndian.Uint16(resp[pos : pos+2])
+		rdLen := int(binary.BigEndian.Uint16(resp[pos+8 : pos+10]))
+		pos += 10
+		if pos+rdLen > len(resp) {
+			break
+		}
+		if rrType == proto.DNSTypeA && rdLen == 4 {
+			ip := net.IPv4(resp[pos], resp[pos+1], resp[pos+2], resp[pos+3]).To4()
+			if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+				return ip, nil
+			}
+		}
+		pos += rdLen
+	}
+	return nil, errors.New("no valid public ipv4 answer")
+}
+
+func skipDNSName(b []byte, pos int) (int, error) {
+	for pos < len(b) {
+		l := int(b[pos])
+		if l == 0 {
+			return pos + 1, nil
+		}
+		if (l & 0xC0) == 0xC0 {
+			if pos+2 > len(b) {
+				return 0, errors.New("truncated dns pointer")
+			}
+			return pos + 2, nil
+		}
+		pos += 1 + l
+	}
+	return 0, errors.New("truncated dns name")
 }

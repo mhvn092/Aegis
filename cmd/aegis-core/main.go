@@ -430,6 +430,9 @@ func runPacketLoop(ctx context.Context, h *windivert.Handle, eng *flow.Engine, s
 		}
 		windivert.CalcChecksums(pkt, a, 0)
 		if _, err := h.Send(pkt, a); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			now := time.Now()
 			if now.Sub(lastSendErrAt) >= 5*time.Second {
 				lastSendErrAt = now

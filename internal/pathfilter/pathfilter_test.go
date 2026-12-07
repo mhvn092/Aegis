@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
@@ -279,5 +280,58 @@ func TestPathFilterEndToEndTLS(t *testing.T) {
 	// 9. youtube.com -> TLS handshake rejected by CA
 	if _, _, err := readResp("https://www.youtube.com/"); err == nil {
 		t.Fatal("9. expected YouTube TLS handshake to be rejected by pathfilter CA")
+	}
+	// 10. X-Aegis-Hop loop guard -> 508 Loop Detected immediately
+	loopReq, _ := http.NewRequest(http.MethodGet, "https://www.reddit.com/r/golang", nil)
+	loopReq.Header.Set("X-Aegis-Hop", "1")
+	loopResp, err := client.Do(loopReq)
+	if err != nil {
+		t.Fatalf("10. expected 508 Loop Detected response, got err=%v", err)
+	}
+	_ = loopResp.Body.Close()
+	if loopResp.StatusCode != http.StatusLoopDetected {
+		t.Fatalf("10. expected status 508 Loop Detected, got %d", loopResp.StatusCode)
+	}
+}
+
+func TestParseDNSAResponseSkipsLoopbackAndHandlesCNAME(t *testing.T) {
+	q, err := buildDNSAQuery("www.reddit.com")
+	if err != nil {
+		t.Fatalf("buildDNSAQuery failed: %v", err)
+	}
+	resp := make([]byte, len(q))
+	copy(resp, q)
+	binary.BigEndian.PutUint16(resp[2:4], 0x8180) // standard response
+	binary.BigEndian.PutUint16(resp[6:8], 3)      // ANCOUNT=3
+
+	// Answer 1: CNAME (pointer 0xC0 0x0C, TYPE=5, CLASS=1, TTL=60, RDATA="\x01x\x00")
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x03, 0x01, 'x', 0x00)
+	// Answer 2: Bogus loopback A record 127.0.22.44 (must be skipped!)
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 127, 0, 22, 44)
+	// Answer 3: Public A record 151.101.1.140
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 151, 101, 1, 140)
+
+	ip, err := parseDNSAResponse(resp)
+	if err != nil {
+		t.Fatalf("parseDNSAResponse failed: %v", err)
+	}
+	if ip.String() != "151.101.1.140" {
+		t.Fatalf("expected 151.101.1.140, got %s", ip.String())
+	}
+}
+
+func TestDialContextRefusesSelfDial(t *testing.T) {
+	ca, err := LoadOrCreateCA(t.TempDir(), func(h string) bool { return h == "www.reddit.com" })
+	if err != nil {
+		t.Fatalf("LoadOrCreateCA failed: %v", err)
+	}
+	srv := NewServer(ca, func(h string) bool { return h == "www.reddit.com" }, nil)
+	tr, ok := srv.proxy.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatal("expected *http.Transport with DialContext")
+	}
+	if c, err := tr.DialContext(context.Background(), "tcp", ListenIP+":443"); err == nil {
+		_ = c.Close()
+		t.Fatal("expected DialContext to refuse self-dial to 127.0.22.44:443")
 	}
 }
