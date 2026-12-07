@@ -86,13 +86,14 @@ func (a *Address) IPv6() bool {
 }
 
 func (a *Address) SetInboundReply(loopback, ipv6 bool) {
-	// Clear Outbound bit (bit 17), set IPChecksum/TCPChecksum/UDPChecksum recalc bits (21,22,23)
-	a.Flags1 &^= (1 << 17)
+	// Set IPChecksum/TCPChecksum/UDPChecksum recalc bits (21,22,23).
+	// WinDivert 2.2 treats all loopback packets as outbound-only (Outbound=1, Loopback=1);
+	// non-loopback replies inject Inbound (Outbound=0, Loopback=0).
 	a.Flags1 |= (1 << 21) | (1 << 22) | (1 << 23)
 	if loopback {
-		a.Flags1 |= (1 << 18)
+		a.Flags1 |= (1 << 17) | (1 << 18)
 	} else {
-		a.Flags1 &^= (1 << 18)
+		a.Flags1 &^= (1 << 17) | (1 << 18)
 	}
 	if ipv6 {
 		a.Flags1 |= (1 << 20)

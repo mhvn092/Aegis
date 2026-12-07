@@ -142,7 +142,11 @@ func TestPathFilterEndToEndTLS(t *testing.T) {
 	var upstreamSawOver18Cookie atomic.Bool
 	var upstreamSawSessionCookie atomic.Bool
 
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upLn, err := net.Listen("tcp", ListenIP+":0")
+	if err != nil {
+		t.Fatalf("listen mock upstream on %s:0 failed: %v", ListenIP, err)
+	}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/gif/", "/b/thread/123", "/r/gonewild", "/over18":
 			blockedPathHits.Add(1)
@@ -171,6 +175,8 @@ func TestPathFilterEndToEndTLS(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
+	upstream.Listener = upLn
+	upstream.StartTLS()
 	defer upstream.Close()
 
 	srv := NewServer(ca, classifier.IsMixedPlatform, nil)
@@ -182,7 +188,7 @@ func TestPathFilterEndToEndTLS(t *testing.T) {
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // test mock upstream cert only
 	})
 
-	tlsAddr, _, err := srv.StartOn("127.0.0.1:0", "127.0.0.1:0")
+	tlsAddr, _, err := srv.StartOn(ListenIP+":0", ListenIP+":0")
 	if err != nil {
 		t.Fatalf("srv.StartOn failed: %v", err)
 	}

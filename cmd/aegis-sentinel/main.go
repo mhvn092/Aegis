@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,17 @@ func (ss *sentinelService) Execute(args []string, r <-chan svc.ChangeRequest, ch
 }
 
 func (ss *sentinelService) run(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = failover.WriteCrashRecord(ss.dataDir, failover.CrashRecord{
+				Timestamp: time.Now().UTC(),
+				Reason:    fmt.Sprintf("sentinel panic: %v", r),
+				Stack:     string(debug.Stack()),
+			})
+			os.Exit(2)
+		}
+	}()
+
 	_ = guard.HardenCurrentProcessDACL()
 
 	stMgr := store.NewManager(store.NewWindowsBackend(ss.dataDir), nil)
@@ -110,6 +122,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 	lastCorePing := time.Now()
 	var coreAllowed, coreBlocked uint64
 	var lastDriverError string
+	var lastWFPError string
 	var recentLogs []flow.LogEntry
 	var gateWFP *wfp.Engine
 	var limpDynamicWFP *wfp.Engine
@@ -143,44 +156,48 @@ func (ss *sentinelService) run(ctx context.Context) {
 	syncWFPForMode := func(mode store.NetMode) {
 		needGate := mode == store.ModeNormal || mode == store.ModeRecovering || mode == store.ModeLimp
 		if needGate {
+			var wfpErr string
 			if gateWFP == nil {
-				if w, err := wfp.OpenEngine("AegisSentinel Gate", false); err == nil {
+				w, err := wfp.OpenEngine("AegisSentinel Gate", false)
+				if err != nil {
+					wfpErr = err.Error()
+				} else {
 					gateWFP = w
 				}
 			}
 			if gateWFP != nil && !gateWFP.VerifyGatePresent() {
-				_ = gateWFP.EnsureGateInstalled(sentinelPath)
+				if err := gateWFP.EnsureGateInstalled(sentinelPath); err != nil {
+					wfpErr = err.Error()
+				}
 			}
+			lastWFPError = wfpErr
 		} else {
 			if gateWFP != nil {
 				_ = gateWFP.Close()
 				gateWFP = nil
 			}
 			_ = wfp.RemoveAllAegisObjects()
+			lastWFPError = ""
 		}
 
 		// In LIMP mode, Sentinel holds the dynamic permit so internet works while
 		// hosts, policies, and WFP QUIC block remain active (§7.2).
 		if mode == store.ModeLimp {
 			if limpDynamicWFP == nil {
-				if w, err := wfp.OpenEngine("AegisSentinel LIMP Permit", true); err == nil {
-					if err := w.InstallDynamicPermit(); err == nil {
-						limpDynamicWFP = w
-					} else {
-						_ = w.Close()
-					}
+				w, err := wfp.OpenEngine("AegisSentinel LIMP Permit", true)
+				if err != nil {
+					lastWFPError = err.Error()
+				} else if err := w.InstallDynamicPermit(); err != nil {
+					lastWFPError = err.Error()
+					_ = w.Close()
+				} else {
+					limpDynamicWFP = w
 				}
 			}
 		} else if limpDynamicWFP != nil {
 			_ = limpDynamicWFP.Close()
 			limpDynamicWFP = nil
 		}
-	}
-
-	syncWFPForMode(ctrl.Mode())
-	if ctrl.Mode() == store.ModeObserve {
-		_ = guard.HardenServiceDACL(guard.ServiceCore, true)
-		_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
 	}
 
 	verifyAndRepairAssets := func() bool {
@@ -237,6 +254,13 @@ func (ss *sentinelService) run(ctx context.Context) {
 		case "status":
 			curSt := odyMgr.State()
 			probe := ctrl.LastProbe()
+			drvErr := lastDriverError
+			if lastWFPError != "" {
+				if drvErr != "" {
+					drvErr += "; "
+				}
+				drvErr += "wfp: " + lastWFPError
+			}
 			sp := &ipc.StatusPayload{
 				NetMode:        ctrl.Mode(),
 				UnsealState:    curSt.UnsealState,
@@ -249,7 +273,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 				PendingAppeals: len(curSt.PendingAppeals),
 				LimpHistory:    ctrl.LimpHistory(),
 				LastProbeOK:    !probe.BrokenByUs && probe.FilteredOK > 0,
-				DriverError:    lastDriverError,
+				DriverError:    drvErr,
 			}
 			if !probe.Timestamp.IsZero() {
 				sp.LastProbeTime = probe.Timestamp.Format(time.RFC3339)
@@ -449,6 +473,19 @@ func (ss *sentinelService) run(ctx context.Context) {
 		}
 	})
 	go func() { _ = ctlSrv.Serve(ctx) }()
+
+	mu.Lock()
+	initMode := ctrl.Mode()
+	syncWFPForMode(initMode)
+	mu.Unlock()
+	if initMode == store.ModeNormal || initMode == store.ModeRecovering || initMode == store.ModeLimp {
+		_ = guard.SyncHostsSection("", rulesDB.UserBlocks, true)
+		_ = guard.SyncProxyBypassForMixedPlatforms(true)
+		_ = guard.ApplyBrowserPolicies(true, st.LockBrowserProxy)
+	} else if initMode == store.ModeObserve {
+		_ = guard.HardenServiceDACL(guard.ServiceCore, true)
+		_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
+	}
 
 	t1s := time.NewTicker(1 * time.Second)
 	t30s := time.NewTicker(30 * time.Second)

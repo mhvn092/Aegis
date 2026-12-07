@@ -16,9 +16,13 @@ func TestAddressStructSize(t *testing.T) {
 	if a.Layer() != LayerNetwork || a.Event() != EventNetworkPacket || !a.Outbound() || !a.Loopback() {
 		t.Fatalf("bitfield decode mismatch: %+v", a)
 	}
+	a.SetInboundReply(false, false)
+	if a.Outbound() || a.Loopback() || a.IPv6() {
+		t.Fatalf("SetInboundReply(false, false) mismatch: %x", a.Flags1)
+	}
 	a.SetInboundReply(true, false)
-	if a.Outbound() || !a.Loopback() || a.IPv6() {
-		t.Fatalf("SetInboundReply mismatch: %x", a.Flags1)
+	if !a.Outbound() || !a.Loopback() || a.IPv6() {
+		t.Fatalf("SetInboundReply(true, false) mismatch (loopback requires Outbound=1 in WinDivert 2.2): %x", a.Flags1)
 	}
 }
 

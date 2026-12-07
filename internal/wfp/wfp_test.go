@@ -47,3 +47,24 @@ func TestDeterministicTunnelGUIDNoCollision(t *testing.T) {
 		t.Fatalf("tunnel GUID collision: a=%v b=%v c=%v", a, b, c)
 	}
 }
+
+func TestWFPConstantsAndRangeABI(t *testing.T) {
+	if FWPM_FILTER_FLAG_PERSISTENT != 0x00000001 {
+		t.Fatalf("FWPM_FILTER_FLAG_PERSISTENT = 0x%x, want 0x1", FWPM_FILTER_FLAG_PERSISTENT)
+	}
+	if FWP_MATCH_EQUAL != 0 || FWP_MATCH_RANGE != 5 || FWP_MATCH_FLAGS_ALL_SET != 6 {
+		t.Fatalf("unexpected match constants: eq=%d range=%d flags=%d", FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_MATCH_FLAGS_ALL_SET)
+	}
+	if FWP_BYTE_BLOB_TYPE != 12 || FWP_RANGE_TYPE != 0x102 {
+		t.Fatalf("unexpected data type constants: blob=%d range=0x%x", FWP_BYTE_BLOB_TYPE, FWP_RANGE_TYPE)
+	}
+	if got := unsafe.Sizeof(Value0{}); got != 16 {
+		t.Fatalf("Value0 size = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(Range0{}); got != 32 {
+		t.Fatalf("Range0 size = %d, want 32", got)
+	}
+	if got := unsafe.Sizeof(ByteBlob{}); got != 16 {
+		t.Fatalf("ByteBlob size = %d, want 16", got)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -81,20 +82,20 @@ const (
 
 	FWPM_PROVIDER_FLAG_PERSISTENT = 0x00000001
 	FWPM_SUBLAYER_FLAG_PERSISTENT = 0x00000001
-	FWPM_FILTER_FLAG_PERSISTENT   = 0x00000002
+	FWPM_FILTER_FLAG_PERSISTENT   = 0x00000001
 
 	FWP_ACTION_BLOCK  = 0x00001001
 	FWP_ACTION_PERMIT = 0x00001002
 
-	FWP_MATCH_EQUAL            = 0
-	FWP_MATCH_FLAGS_ALL_SET    = 7
-	FWP_MATCH_RANGE            = 9
+	FWP_MATCH_EQUAL         = 0
+	FWP_MATCH_RANGE         = 5
+	FWP_MATCH_FLAGS_ALL_SET = 6
 
-	FWP_UINT8           = 1
-	FWP_UINT16          = 2
-	FWP_UINT32          = 3
-	FWP_BYTE_BLOB_TYPE  = 11
-	FWP_RANGE_TYPE      = 12
+	FWP_UINT8          = 1
+	FWP_UINT16         = 2
+	FWP_UINT32         = 3
+	FWP_BYTE_BLOB_TYPE = 12
+	FWP_RANGE_TYPE     = 0x102
 
 	FWP_CONDITION_FLAG_IS_LOOPBACK = 0x00000001
 
@@ -257,8 +258,12 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 		Flags:       FWPM_PROVIDER_FLAG_PERSISTENT,
 	}
 	if r1, _, _ := procFwpmProviderAdd0.Call(uintptr(e.handle), uintptr(unsafe.Pointer(&prov)), 0); r1 != 0 && uint32(r1) != FWP_E_ALREADY_EXISTS {
+		runtime.KeepAlive(pName)
+		runtime.KeepAlive(prov)
 		return fmt.Errorf("FwpmProviderAdd0: 0x%08x", uint32(r1))
 	}
+	runtime.KeepAlive(pName)
+	runtime.KeepAlive(prov)
 
 	slName, _ := windows.UTF16PtrFromString("AEGIS-GATE")
 	sl := SubLayer0{
@@ -269,8 +274,12 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 		Weight:      0xFF00,
 	}
 	if r1, _, _ := procFwpmSubLayerAdd0.Call(uintptr(e.handle), uintptr(unsafe.Pointer(&sl)), 0); r1 != 0 && uint32(r1) != FWP_E_ALREADY_EXISTS {
+		runtime.KeepAlive(slName)
+		runtime.KeepAlive(sl)
 		return fmt.Errorf("FwpmSubLayerAdd0: 0x%08x", uint32(r1))
 	}
+	runtime.KeepAlive(slName)
+	runtime.KeepAlive(sl)
 
 	// 1. Weight 1: Persistent BLOCK all outbound on ALE_AUTH_CONNECT (v4 & v6)
 	if err := e.addSimpleFilterLocked(FilterBlockV4Key, "AEGIS Gate Block V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 1, FWP_ACTION_BLOCK, nil); err != nil {
@@ -280,7 +289,8 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 		return err
 	}
 
-	// 2. Weight 10: Persistent PERMIT loopback (v4 & v6) so local proxy IPC stays healthy
+	// 2. Weight 11: Persistent PERMIT loopback (v4 & v6) so local proxy IPC stays healthy
+	// (higher than default block [1] and QUIC block [10], lower than probe port block [12]).
 	loopCond := []FilterCondition0{{
 		FieldKey:  ConditionFlags,
 		MatchType: FWP_MATCH_FLAGS_ALL_SET,
@@ -289,31 +299,31 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 			Value: FWP_CONDITION_FLAG_IS_LOOPBACK,
 		},
 	}}
-	if err := e.addSimpleFilterLocked(FilterPermitLoopV4Key, "AEGIS Permit Loopback V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_PERMIT, loopCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterPermitLoopV4Key, "AEGIS Permit Loopback V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 11, FWP_ACTION_PERMIT, loopCond); err != nil {
 		return err
 	}
-	if err := e.addSimpleFilterLocked(FilterPermitLoopV6Key, "AEGIS Permit Loopback V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_PERMIT, loopCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterPermitLoopV6Key, "AEGIS Permit Loopback V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 11, FWP_ACTION_PERMIT, loopCond); err != nil {
 		return err
 	}
 
-	// 3. Weight 10: Persistent PERMIT DHCP (UDP DstPort 67) & Sentinel exempt probe ports (49990-49999)
+	// 3. Weight 5: Persistent PERMIT DHCP (UDP DstPort 67 / 547)
 	dhcpCond := []FilterCondition0{
 		{FieldKey: ConditionIPProtocol, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT8, Value: 17}},
 		{FieldKey: ConditionIPRemotePort, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT16, Value: 67}},
 	}
-	if err := e.addSimpleFilterLocked(FilterPermitDHCPV4Key, "AEGIS Permit DHCP V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_PERMIT, dhcpCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterPermitDHCPV4Key, "AEGIS Permit DHCP V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 5, FWP_ACTION_PERMIT, dhcpCond); err != nil {
 		return err
 	}
 	dhcp6Cond := []FilterCondition0{
 		{FieldKey: ConditionIPProtocol, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT8, Value: 17}},
 		{FieldKey: ConditionIPRemotePort, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT16, Value: 547}},
 	}
-	if err := e.addSimpleFilterLocked(FilterPermitDHCPV6Key, "AEGIS Permit DHCP V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_PERMIT, dhcp6Cond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterPermitDHCPV6Key, "AEGIS Permit DHCP V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 5, FWP_ACTION_PERMIT, dhcp6Cond); err != nil {
 		return err
 	}
 
-	// 3b. Weight 22: Persistent BLOCK local probe ports 49990-49999 for all apps so no process
-	// can bypass WinDivert's exclusion; weight 25 PERMIT strictly for AegisSentinel App ID (§8.3).
+	// 3b. Weight 12: Persistent BLOCK local probe ports 49990-49999 for all apps so no process
+	// can bypass WinDivert's exclusion; weight 14 PERMIT strictly for AegisSentinel App ID (§8.3).
 	probePortRange := Range0{
 		ValueLow:  Value0{Type: FWP_UINT16, Value: 49990},
 		ValueHigh: Value0{Type: FWP_UINT16, Value: 49999},
@@ -321,12 +331,15 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 	probeBlockCond := []FilterCondition0{
 		{FieldKey: ConditionIPLocalPort, MatchType: FWP_MATCH_RANGE, ConditionValue: Value0{Type: FWP_RANGE_TYPE, Value: uint64(uintptr(unsafe.Pointer(&probePortRange)))}},
 	}
-	if err := e.addSimpleFilterLocked(FilterBlockProbePortsV4Key, "AEGIS Block Probe Ports V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 22, FWP_ACTION_BLOCK, probeBlockCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterBlockProbePortsV4Key, "AEGIS Block Probe Ports V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 12, FWP_ACTION_BLOCK, probeBlockCond); err != nil {
+		runtime.KeepAlive(&probePortRange)
 		return err
 	}
-	if err := e.addSimpleFilterLocked(FilterBlockProbePortsV6Key, "AEGIS Block Probe Ports V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 22, FWP_ACTION_BLOCK, probeBlockCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterBlockProbePortsV6Key, "AEGIS Block Probe Ports V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 12, FWP_ACTION_BLOCK, probeBlockCond); err != nil {
+		runtime.KeepAlive(&probePortRange)
 		return err
 	}
+	runtime.KeepAlive(&probePortRange)
 
 	if sentinelExePath != "" {
 		if appBlob, err := getAppIDBlob(sentinelExePath); err == nil {
@@ -339,20 +352,21 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 				{FieldKey: ConditionALEAppID, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_BYTE_BLOB_TYPE, Value: uint64(uintptr(unsafe.Pointer(appBlob)))}},
 				{FieldKey: ConditionIPLocalPort, MatchType: FWP_MATCH_RANGE, ConditionValue: Value0{Type: FWP_RANGE_TYPE, Value: uint64(uintptr(unsafe.Pointer(&rng)))}},
 			}
-			_ = e.addSimpleFilterLocked(FilterPermitProbeV4Key, "AEGIS Exempt Probe V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 25, FWP_ACTION_PERMIT, probeCond)
-			_ = e.addSimpleFilterLocked(FilterPermitProbeV6Key, "AEGIS Exempt Probe V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 25, FWP_ACTION_PERMIT, probeCond)
+			_ = e.addSimpleFilterLocked(FilterPermitProbeV4Key, "AEGIS Exempt Probe V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 14, FWP_ACTION_PERMIT, probeCond)
+			_ = e.addSimpleFilterLocked(FilterPermitProbeV6Key, "AEGIS Exempt Probe V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 14, FWP_ACTION_PERMIT, probeCond)
+			runtime.KeepAlive(&rng)
 		}
 	}
 
-	// 4. Weight 20: Persistent BLOCK QUIC (UDP/443) for untrusted apps (§3.4)
+	// 4. Weight 10: Persistent BLOCK QUIC (UDP/443) for untrusted apps (§3.4)
 	quicCond := []FilterCondition0{
 		{FieldKey: ConditionIPProtocol, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT8, Value: 17}},
 		{FieldKey: ConditionIPRemotePort, MatchType: FWP_MATCH_EQUAL, ConditionValue: Value0{Type: FWP_UINT16, Value: 443}},
 	}
-	if err := e.addSimpleFilterLocked(FilterQUICBlockV4Key, "AEGIS Block QUIC V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 20, FWP_ACTION_BLOCK, quicCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterQUICBlockV4Key, "AEGIS Block QUIC V4", LayerALEAuthConnectV4, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_BLOCK, quicCond); err != nil {
 		return err
 	}
-	if err := e.addSimpleFilterLocked(FilterQUICBlockV6Key, "AEGIS Block QUIC V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 20, FWP_ACTION_BLOCK, quicCond); err != nil {
+	if err := e.addSimpleFilterLocked(FilterQUICBlockV6Key, "AEGIS Block QUIC V6", LayerALEAuthConnectV6, FWPM_FILTER_FLAG_PERSISTENT, 10, FWP_ACTION_BLOCK, quicCond); err != nil {
 		return err
 	}
 
@@ -363,7 +377,7 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 	return nil
 }
 
-// InstallDynamicPermit adds the weight-15 PERMIT-ALL filter inside a FWPM_SESSION_FLAG_DYNAMIC session (§6.1).
+// InstallDynamicPermit adds the weight-8 PERMIT-ALL filter inside a FWPM_SESSION_FLAG_DYNAMIC session (§6.1).
 // When the owning process dies, BFE automatically deletes this permit and the weight-1 BLOCK gate closes.
 func (e *Engine) InstallDynamicPermit() error {
 	e.mu.Lock()
@@ -371,13 +385,13 @@ func (e *Engine) InstallDynamicPermit() error {
 	if e.handle == 0 || !e.dynamic {
 		return fmt.Errorf("requires open dynamic wfp engine")
 	}
-	if err := e.addSimpleFilterLocked(FilterDynamicPermitV4Key, "AEGIS Dynamic Permit V4", LayerALEAuthConnectV4, 0, 15, FWP_ACTION_PERMIT, nil); err != nil {
+	if err := e.addSimpleFilterLocked(FilterDynamicPermitV4Key, "AEGIS Dynamic Permit V4", LayerALEAuthConnectV4, 0, 8, FWP_ACTION_PERMIT, nil); err != nil {
 		return err
 	}
-	return e.addSimpleFilterLocked(FilterDynamicPermitV6Key, "AEGIS Dynamic Permit V6", LayerALEAuthConnectV6, 0, 15, FWP_ACTION_PERMIT, nil)
+	return e.addSimpleFilterLocked(FilterDynamicPermitV6Key, "AEGIS Dynamic Permit V6", LayerALEAuthConnectV6, 0, 8, FWP_ACTION_PERMIT, nil)
 }
 
-// PermitTrustedTunnelAppQUIC adds a weight-25 dynamic permit for a verified VPN/proxy executable on UDP/443 (§3.4, §3.6).
+// PermitTrustedTunnelAppQUIC adds a weight-14 dynamic permit for a verified VPN/proxy executable on UDP/443 (§3.4, §3.6).
 func (e *Engine) PermitTrustedTunnelAppQUIC(exePath string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -397,10 +411,10 @@ func (e *Engine) PermitTrustedTunnelAppQUIC(exePath string) error {
 	}
 	k4 := deterministicTunnelGUID(exePath, 4)
 	k6 := deterministicTunnelGUID(exePath, 6)
-	if err := e.addSimpleFilterLocked(k4, "AEGIS Tunnel QUIC V4", LayerALEAuthConnectV4, 0, 25, FWP_ACTION_PERMIT, cond); err != nil {
+	if err := e.addSimpleFilterLocked(k4, "AEGIS Tunnel QUIC V4", LayerALEAuthConnectV4, 0, 14, FWP_ACTION_PERMIT, cond); err != nil {
 		return err
 	}
-	return e.addSimpleFilterLocked(k6, "AEGIS Tunnel QUIC V6", LayerALEAuthConnectV6, 0, 25, FWP_ACTION_PERMIT, cond)
+	return e.addSimpleFilterLocked(k6, "AEGIS Tunnel QUIC V6", LayerALEAuthConnectV6, 0, 14, FWP_ACTION_PERMIT, cond)
 }
 
 // RemoveAllAegisObjects cleanly removes all AEGIS WFP filters, sublayer, and provider (for rescue/uninstall).
@@ -474,6 +488,9 @@ func (e *Engine) addSimpleFilterLocked(key windows.GUID, name string, layer wind
 	}
 	var id uint64
 	r1, _, _ := procFwpmFilterAdd0.Call(uintptr(e.handle), uintptr(unsafe.Pointer(&f)), 0, uintptr(unsafe.Pointer(&id)))
+	runtime.KeepAlive(nPtr)
+	runtime.KeepAlive(conds)
+	runtime.KeepAlive(&f)
 	if r1 != 0 && uint32(r1) != FWP_E_ALREADY_EXISTS {
 		return fmt.Errorf("FwpmFilterAdd0(%s): 0x%08x", name, uint32(r1))
 	}
