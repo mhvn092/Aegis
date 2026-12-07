@@ -124,13 +124,22 @@ type LogEntry struct {
 	Observed  bool      `json:"observed"`
 }
 
+type selfSocketKey struct {
+	Proto uint8
+	IP    netip.Addr
+	Port  uint16
+}
+
 // Engine inspects outbound packets across direct, TUN, and loopback paths.
 type Engine struct {
-	classifier    *classify.Classifier
-	procTable     *ProcessTable
-	trustedCheck  func(pid uint32) bool
-	observeOnly   bool
-	selfPID       uint32
+	classifier   *classify.Classifier
+	procTable    *ProcessTable
+	trustedCheck func(pid uint32) bool
+	observeOnly  bool
+	selfPID      uint32
+
+	selfMu      sync.RWMutex
+	selfSockets map[selfSocketKey]struct{}
 
 	mu      sync.Mutex
 	flows   map[Tuple]*tcpFlow
@@ -146,6 +155,7 @@ func NewEngine(c *classify.Classifier, pt *ProcessTable, trustedCheck func(pid u
 		classifier:   c,
 		procTable:    pt,
 		trustedCheck: trustedCheck,
+		selfSockets:  make(map[selfSocketKey]struct{}),
 		flows:        make(map[Tuple]*tcpFlow),
 		logs:         make([]LogEntry, 0, 512),
 	}
@@ -155,6 +165,73 @@ func (e *Engine) SetSelfPID(pid uint32) {
 	e.mu.Lock()
 	e.selfPID = pid
 	e.mu.Unlock()
+}
+
+func socketKeyFromAddr(protoNum uint8, addr net.Addr) (selfSocketKey, bool) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if a == nil || a.Port <= 0 {
+			return selfSocketKey{}, false
+		}
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			return selfSocketKey{}, false
+		}
+		return selfSocketKey{Proto: protoNum, IP: ip.Unmap(), Port: uint16(a.Port)}, true
+	case *net.UDPAddr:
+		if a == nil || a.Port <= 0 {
+			return selfSocketKey{}, false
+		}
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			return selfSocketKey{}, false
+		}
+		return selfSocketKey{Proto: protoNum, IP: ip.Unmap(), Port: uint16(a.Port)}, true
+	default:
+		return selfSocketKey{}, false
+	}
+}
+
+// RegisterSelfSocket records an active local socket opened by AegisCore's pathfilter
+// before any packets are written, avoiding any race with H_FLOW PID assignment.
+func (e *Engine) RegisterSelfSocket(protoNum uint8, addr net.Addr) {
+	k, ok := socketKeyFromAddr(protoNum, addr)
+	if !ok {
+		return
+	}
+	e.selfMu.Lock()
+	e.selfSockets[k] = struct{}{}
+	e.selfMu.Unlock()
+}
+
+// UnregisterSelfSocket removes a previously registered AegisCore upstream socket on close.
+func (e *Engine) UnregisterSelfSocket(protoNum uint8, addr net.Addr) {
+	k, ok := socketKeyFromAddr(protoNum, addr)
+	if !ok {
+		return
+	}
+	e.selfMu.Lock()
+	delete(e.selfSockets, k)
+	e.selfMu.Unlock()
+}
+
+func (e *Engine) isSelfSocket(protoNum uint8, srcIP netip.Addr, srcPort uint16) bool {
+	if srcPort == 0 || !srcIP.IsValid() {
+		return false
+	}
+	ip := srcIP.Unmap()
+	e.selfMu.RLock()
+	_, ok := e.selfSockets[selfSocketKey{Proto: protoNum, IP: ip, Port: srcPort}]
+	if !ok {
+		// Also match wildcard bind addresses if reported as 0.0.0.0 / ::
+		if ip.Is4() {
+			_, ok = e.selfSockets[selfSocketKey{Proto: protoNum, IP: netip.IPv4Unspecified(), Port: srcPort}]
+		} else {
+			_, ok = e.selfSockets[selfSocketKey{Proto: protoNum, IP: netip.IPv6Unspecified(), Port: srcPort}]
+		}
+	}
+	e.selfMu.RUnlock()
+	return ok
 }
 
 func (e *Engine) RecordExternalEvent(domain, path, reason string, blocked, observed bool) {
@@ -262,7 +339,7 @@ func (e *Engine) InspectPacket(raw []byte, isLoopback bool, now time.Time) Decis
 	e.mu.Lock()
 	selfPID := e.selfPID
 	e.mu.Unlock()
-	if (selfPID != 0 && pid == selfPID) || pkt.DstIP == mixedFilterIP {
+	if e.isSelfSocket(pkt.Proto, pkt.SrcIP, pkt.SrcPort) || (selfPID != 0 && pid == selfPID) || pkt.DstIP == mixedFilterIP {
 		return Decision{Action: ActionPass, ProcessID: pid, Path: "PF"}
 	}
 

@@ -2,6 +2,7 @@ package pathfilter
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -10,27 +11,78 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"aegis/internal/failover"
+	"aegis/internal/proto"
 )
 
 const ListenIP = "127.0.22.44"
 
 type EventFunc func(domain, path string, blocked bool, reason string)
+type SocketTrackerFunc func(protoNum uint8, localAddr net.Addr, add bool)
 
 type Server struct {
-	ca         *CA
-	isMixed    func(string) bool
-	onEvent    EventFunc
-	mu         sync.Mutex
-	srvTLS     *http.Server
-	srvHTTP    *http.Server
-	lnTLS      net.Listener
-	lnHTTP     net.Listener
-	proxy      *httputil.ReverseProxy
+	ca          *CA
+	isMixed     func(string) bool
+	onEvent     EventFunc
+	mu          sync.Mutex
+	trackSocket SocketTrackerFunc
+	srvTLS      *http.Server
+	srvHTTP     *http.Server
+	lnTLS       net.Listener
+	lnHTTP      net.Listener
+	proxy       *httputil.ReverseProxy
+}
+
+type trackedConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return c.Conn.Close()
+}
+
+func (s *Server) SetSocketTracker(fn SocketTrackerFunc) {
+	s.mu.Lock()
+	s.trackSocket = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) SetUpstreamTransport(rt http.RoundTripper) {
+	if rt != nil && s.proxy != nil {
+		s.proxy.Transport = rt
+	}
+}
+
+func (s *Server) wrapTrackedConn(protoNum uint8, c net.Conn) net.Conn {
+	if c == nil {
+		return nil
+	}
+	s.mu.Lock()
+	fn := s.trackSocket
+	s.mu.Unlock()
+	if fn == nil {
+		return c
+	}
+	localAddr := c.LocalAddr()
+	fn(protoNum, localAddr, true)
+	return &trackedConn{
+		Conn: c,
+		onClose: func() {
+			fn(protoNum, localAddr, false)
+		},
+	}
 }
 
 func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
@@ -48,9 +100,12 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 			d := net.Dialer{Timeout: 3 * time.Second}
 			c, err := d.DialContext(ctx, "udp", "1.1.1.1:53")
 			if err != nil {
-				return d.DialContext(ctx, "udp", "8.8.8.8:53")
+				c, err = d.DialContext(ctx, "udp", "8.8.8.8:53")
 			}
-			return c, nil
+			if err != nil {
+				return nil, err
+			}
+			return s.wrapTrackedConn(proto.ProtoUDP, c), nil
 		},
 	}
 	directDialer := &net.Dialer{
@@ -59,7 +114,13 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 	}
 
 	tr := &http.Transport{
-		DialContext: directDialer.DialContext,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			c, err := directDialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return s.wrapTrackedConn(proto.ProtoTCP, c), nil
+		},
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			return failover.DetectSystemLoopbackProxy(), nil
 		},
@@ -86,6 +147,27 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 			if !isRedditHost(host) {
 				return nil
 			}
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				loc := strings.ToLower(resp.Header.Get("Location"))
+				if strings.Contains(loc, "/over18") {
+					if resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					reason := "reddit over18 redirect blocked"
+					s.emit(host, resp.Request.URL.Path, true, reason)
+					blockHTML := formatBlockPage(host, resp.Request.URL.Path, reason)
+					resp.StatusCode = http.StatusForbidden
+					resp.Status = "403 Forbidden"
+					resp.Header.Del("Location")
+					resp.Header.Del("Content-Encoding")
+					resp.Header.Del("Transfer-Encoding")
+					resp.Header.Set("Content-Type", "text/html; charset=utf-8")
+					resp.Header.Set("Content-Length", strconv.Itoa(len(blockHTML)))
+					resp.ContentLength = int64(len(blockHTML))
+					resp.Body = io.NopCloser(strings.NewReader(blockHTML))
+					return nil
+				}
+			}
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
 			if !strings.Contains(ct, "text/html") && !strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/javascript") {
 				return nil
@@ -110,13 +192,25 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 			}
 			_ = origBody.Close()
 
-			if IsRedditNSFWResponse(resp.Request.URL.Path, ct, bodyBytes) {
+			inspectBytes := bodyBytes
+			if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+				if gz, err := gzip.NewReader(bytes.NewReader(bodyBytes)); err == nil {
+					if decoded, err := io.ReadAll(io.LimitReader(gz, 2*1024*1024)); err == nil {
+						inspectBytes = decoded
+					}
+					_ = gz.Close()
+				}
+			}
+
+			if IsRedditNSFWResponse(resp.Request.URL.Path, ct, inspectBytes) {
 				s.emit(host, resp.Request.URL.Path, true, "reddit over18 response blocked")
 				blockHTML := formatBlockPage(host, resp.Request.URL.Path, "reddit over18 response blocked")
 				resp.StatusCode = http.StatusForbidden
 				resp.Status = "403 Forbidden"
-				resp.Header.Set("Content-Type", "text/html; charset=utf-8")
 				resp.Header.Del("Content-Encoding")
+				resp.Header.Del("Transfer-Encoding")
+				resp.Header.Set("Content-Type", "text/html; charset=utf-8")
+				resp.Header.Set("Content-Length", strconv.Itoa(len(blockHTML)))
 				resp.ContentLength = int64(len(blockHTML))
 				resp.Body = io.NopCloser(strings.NewReader(blockHTML))
 				return nil
@@ -124,6 +218,9 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 
 			resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 			resp.ContentLength = int64(len(bodyBytes))
+			if resp.Header.Get("Content-Length") != "" {
+				resp.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -135,24 +232,33 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 }
 
 func (s *Server) Start() error {
+	_, _, err := s.StartOn(ListenIP+":443", ListenIP+":80")
+	return err
+}
+
+func (s *Server) StartOn(tlsAddr, httpAddr string) (actualTLSAddr, actualHTTPAddr string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lnTLS != nil {
-		return nil
+		var hAddr string
+		if s.lnHTTP != nil {
+			hAddr = s.lnHTTP.Addr().String()
+		}
+		return s.lnTLS.Addr().String(), hAddr, nil
 	}
 
 	tlsCfg := &tls.Config{
 		GetCertificate: s.ca.GetCertificate,
 		MinVersion:     tls.VersionTLS12,
 	}
-	lnTLS, err := tls.Listen("tcp", ListenIP+":443", tlsCfg)
+	lnTLS, err := tls.Listen("tcp", tlsAddr, tlsCfg)
 	if err != nil {
-		return fmt.Errorf("listen %s:443: %w", ListenIP, err)
+		return "", "", fmt.Errorf("listen %s: %w", tlsAddr, err)
 	}
-	lnHTTP, err := net.Listen("tcp", ListenIP+":80")
+	lnHTTP, err := net.Listen("tcp", httpAddr)
 	if err != nil {
 		_ = lnTLS.Close()
-		return fmt.Errorf("listen %s:80: %w", ListenIP, err)
+		return "", "", fmt.Errorf("listen %s: %w", httpAddr, err)
 	}
 
 	s.lnTLS = lnTLS
@@ -162,7 +268,7 @@ func (s *Server) Start() error {
 
 	go func() { _ = s.srvTLS.Serve(lnTLS) }()
 	go func() { _ = s.srvHTTP.Serve(lnHTTP) }()
-	return nil
+	return lnTLS.Addr().String(), lnHTTP.Addr().String(), nil
 }
 
 func (s *Server) Stop() {

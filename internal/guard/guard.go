@@ -28,7 +28,21 @@ var (
 	procSetKernelObjectSecurity = advapi32.NewProc("SetKernelObjectSecurity")
 	procSetServiceObjectSec     = advapi32.NewProc("SetServiceObjectSecurity")
 	procConvertStringSDToSDW    = advapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+
+	wininet                  = windows.NewLazySystemDLL("wininet.dll")
+	procInternetSetOptionW   = wininet.NewProc("InternetSetOptionW")
 )
+
+const (
+	internetOptionRefresh         = 37
+	internetOptionSettingsChanged = 39
+)
+
+// NotifyProxySettingsChanged informs WinINet/browsers that Internet Settings (ProxyOverride) changed.
+func NotifyProxySettingsChanged() {
+	_, _, _ = procInternetSetOptionW.Call(0, internetOptionSettingsChanged, 0, 0)
+	_, _, _ = procInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
+}
 
 const (
 	DACL_SECURITY_INFORMATION = 0x00000004
@@ -350,6 +364,7 @@ func SyncProxyBypassForMixedPlatforms(enable bool) error {
 	if err != nil {
 		return err
 	}
+	anyChanged := false
 	for _, sid := range sids {
 		if sid == ".DEFAULT" || len(sid) < 8 || strings.HasSuffix(sid, "_Classes") {
 			continue
@@ -362,9 +377,14 @@ func SyncProxyBypassForMixedPlatforms(enable bool) error {
 		cur, _, _ := k.GetStringValue("ProxyOverride")
 		updated := updateProxyOverride(cur, enable)
 		if updated != cur {
-			_ = k.SetStringValue("ProxyOverride", updated)
+			if err := k.SetStringValue("ProxyOverride", updated); err == nil {
+				anyChanged = true
+			}
 		}
 		_ = k.Close()
+	}
+	if anyChanged {
+		NotifyProxySettingsChanged()
 	}
 	return nil
 }
@@ -376,6 +396,7 @@ func updateProxyOverride(cur string, enable bool) string {
 	}
 	var kept []string
 	seen := make(map[string]bool)
+	hasLocal := false
 	for _, part := range strings.Split(cur, ";") {
 		p := strings.TrimSpace(part)
 		if p == "" {
@@ -383,6 +404,10 @@ func updateProxyOverride(cur string, enable bool) string {
 		}
 		low := strings.ToLower(p)
 		if tokenSet[low] {
+			continue
+		}
+		if low == "<local>" {
+			hasLocal = true
 			continue
 		}
 		if !seen[low] {
@@ -396,6 +421,9 @@ func updateProxyOverride(cur string, enable bool) string {
 				kept = append(kept, tok)
 			}
 		}
+	}
+	if hasLocal {
+		kept = append(kept, "<local>")
 	}
 	return strings.Join(kept, ";")
 }

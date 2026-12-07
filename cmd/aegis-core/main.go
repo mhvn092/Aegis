@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -224,6 +225,13 @@ func (cs *coreService) run(ctx context.Context) {
 				}
 				srv := pathfilter.NewServer(ca, classifier.IsMixedPlatform, func(domain, reqPath string, blocked bool, reason string) {
 					engine.RecordExternalEvent(domain, reqPath, reason, blocked, false)
+				})
+				srv.SetSocketTracker(func(protoNum uint8, localAddr net.Addr, add bool) {
+					if add {
+						engine.RegisterSelfSocket(protoNum, localAddr)
+					} else {
+						engine.UnregisterSelfSocket(protoNum, localAddr)
+					}
 				})
 				if err := srv.Start(); err != nil {
 					log.Printf("pathfilter.Start error: %v", err)

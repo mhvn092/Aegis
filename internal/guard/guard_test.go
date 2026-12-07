@@ -57,3 +57,17 @@ func TestRepairAssetIfCorrupt(t *testing.T) {
 		t.Fatalf("repaired contents mismatch: %q", string(got))
 	}
 }
+
+func TestUpdateProxyOverridePreservesLocalLast(t *testing.T) {
+	enabled := updateProxyOverride("localhost;127.*;<local>", true)
+	if !strings.HasSuffix(enabled, ";<local>") {
+		t.Fatalf("expected <local> at end when enabled, got %q", enabled)
+	}
+	if !strings.Contains(enabled, "reddit.com") || !strings.Contains(enabled, "*.4chan.org") {
+		t.Fatalf("expected mixed tokens added, got %q", enabled)
+	}
+	disabled := updateProxyOverride(enabled, false)
+	if disabled != "localhost;127.*;<local>" {
+		t.Fatalf("expected clean restore on disable, got %q", disabled)
+	}
+}

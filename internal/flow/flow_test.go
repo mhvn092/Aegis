@@ -2,6 +2,7 @@ package flow
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -393,4 +394,70 @@ func TestDecoyConflictingPacketBlockedIfAdult(t *testing.T) {
 	if d.Action != ActionBlockRST {
 		t.Fatalf("expected conflicting evil decoy to block flow, got %v", d.Action)
 	}
+}
+
+func TestSelfSocketBypassPreventsHFlowRace(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), NewProcessTable(), nil)
+	eng.SetSelfPID(9999)
+	now := time.Now()
+
+	// 1. TCP CONNECT to loopback proxy for www.reddit.com with pid=0 (before H_FLOW arrives)
+	connectPayload := []byte("CONNECT www.reddit.com:443 HTTP/1.1\r\nHost: www.reddit.com:443\r\n\r\n")
+	unregPkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 58100, 10809, 100, 1, connectPayload)
+	if dec := eng.InspectPacket(unregPkt, true, now); dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockMixedBypass {
+		t.Fatalf("expected unregistered pid=0 mixed proxy bypass to block, got %+v", dec)
+	}
+
+	// Register TCP source socket -> even with pid=0 and a fresh flow port, must pass immediately
+	tcpAddr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 58101}
+	eng.RegisterSelfSocket(proto.ProtoTCP, tcpAddr)
+	regPkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 58101, 10809, 100, 1, connectPayload)
+	if dec := eng.InspectPacket(regPkt, true, now); dec.Action != ActionPass || dec.Path != "PF" {
+		t.Fatalf("expected registered self TCP socket to pass, got %+v", dec)
+	}
+	eng.UnregisterSelfSocket(proto.ProtoTCP, tcpAddr)
+
+	// New port after unregister (or same unregistered tuple) blocks again
+	pAfterUnreg := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 58101, 10809, 200, 1, connectPayload)
+	if dec := eng.InspectPacket(pAfterUnreg, true, now); dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockMixedBypass {
+		t.Fatalf("expected packet after UnregisterSelfSocket to block again, got %+v", dec)
+	}
+
+	// 2. UDP DNS A query for www.reddit.com to 1.1.1.1:53 with pid=0
+	var dns []byte
+	dns = binary.BigEndian.AppendUint16(dns, 0x3344)
+	dns = binary.BigEndian.AppendUint16(dns, 0x0100)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+	dns = append(dns, make([]byte, 6)...)
+	dns = append(dns, 3, 'w', 'w', 'w', 6, 'r', 'e', 'd', 'd', 'i', 't', 3, 'c', 'o', 'm', 0)
+	dns = binary.BigEndian.AppendUint16(dns, proto.DNSTypeA)
+	dns = binary.BigEndian.AppendUint16(dns, 1)
+
+	buildUDPPkt := func(srcPort uint16) []byte {
+		s4 := netip.MustParseAddr("10.0.0.2").As4()
+		d4 := netip.MustParseAddr("1.1.1.1").As4()
+		pkt := make([]byte, 28+len(dns))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = proto.ProtoUDP
+		copy(pkt[12:16], s4[:])
+		copy(pkt[16:20], d4[:])
+		binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+		binary.BigEndian.PutUint16(pkt[22:24], 53)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(dns)))
+		copy(pkt[28:], dns)
+		return pkt
+	}
+
+	if dec := eng.InspectPacket(buildUDPPkt(58200), false, now); dec.Action != ActionInjectReply {
+		t.Fatalf("expected unregistered mixed DNS query to inject 127.0.22.44, got %+v", dec)
+	}
+
+	udpAddr := &net.UDPAddr{IP: net.ParseIP("10.0.0.2"), Port: 58201}
+	eng.RegisterSelfSocket(proto.ProtoUDP, udpAddr)
+	if dec := eng.InspectPacket(buildUDPPkt(58201), false, now); dec.Action != ActionPass || dec.Path != "PF" {
+		t.Fatalf("expected registered self UDP DNS socket to pass directly to 1.1.1.1, got %+v", dec)
+	}
+	eng.UnregisterSelfSocket(proto.ProtoUDP, udpAddr)
 }

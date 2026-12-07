@@ -443,6 +443,7 @@ var DefaultTrustedTunnelNames = []string{
 	"HiddifyCli.exe",
 	"happ.exe",
 	"happd.exe",
+	"tun2proxy-bin.exe",
 	"nekobox_core.exe",
 	"nekoray_core.exe",
 	"psiphon.exe",

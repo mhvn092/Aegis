@@ -156,6 +156,7 @@ func main() {
 	case "enforce":
 		resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "enforce"}, 3*time.Second)
 		mustOK(resp, err)
+		guard.NotifyProxySettingsChanged()
 		fmt.Println(resp.Message)
 
 	case "arm-now":
@@ -173,6 +174,7 @@ func main() {
 		cid, ans := performServerChallenge("unseal-confirm")
 		resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "unseal-confirm", ChallengeID: cid, ChallengeAnswer: ans}, 3*time.Second)
 		mustOK(resp, err)
+		guard.NotifyProxySettingsChanged()
 		fmt.Println(resp.Message)
 
 	case "lock":
@@ -189,6 +191,7 @@ func main() {
 		_ = wfp.RemoveAllAegisObjects()
 		_ = guard.SyncHostsSection("", nil, false)
 		_ = guard.SyncProxyBypassForMixedPlatforms(false)
+		guard.NotifyProxySettingsChanged()
 		_ = guard.ApplyBrowserPolicies(false, false)
 		_ = pathfilter.UninstallRootCA()
 		fmt.Println("Cleaned WFP filters, hosts section, and browser policies.")

@@ -140,8 +140,8 @@ func SanitizeRedditRequest(req *http.Request) {
 			req.URL.RawQuery = vals.Encode()
 		}
 	}
-	// Force uncompressed HTML/JSON so we can check over18 markers cleanly
-	req.Header.Set("Accept-Encoding", "identity")
+	// Allow http.Transport to handle gzip/identity transparently so ModifyResponse inspects decoded text.
+	req.Header.Del("Accept-Encoding")
 }
 
 // IsRedditNSFWResponse checks Reddit HTML/JSON responses for authoritative NSFW markers.
@@ -156,6 +156,8 @@ func IsRedditNSFWResponse(reqPath, contentType string, body []byte) bool {
 	interstitialMarkers := [][]byte{
 		[]byte("nsfw-blocking-modal"),
 		[]byte("over18-interstitial"),
+		[]byte("xpromo-nsfw-blocking"),
+		[]byte("subreddit-nsfw"),
 		[]byte(`href="/over18`),
 		[]byte(`name="rating" content="adult"`),
 	}
@@ -179,7 +181,9 @@ func IsRedditNSFWResponse(reqPath, contentType string, body []byte) bool {
 			[]byte(`"isNsfw":true`),
 			[]byte(`"isNsfw": true`),
 			[]byte(`"is_nsfw":true`),
+			[]byte(`"subreddit_nsfw":true`),
 			[]byte(`is-nsfw="true"`),
+			[]byte(`nsfw="true"`),
 		}
 		for _, m := range entityMarkers {
 			if bytes.Contains(body, m) {

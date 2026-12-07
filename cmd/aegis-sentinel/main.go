@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"aegis/internal/flow"
 	"aegis/internal/guard"
 	"aegis/internal/ipc"
+	"aegis/internal/lists"
 	"aegis/internal/odysseus"
 	"aegis/internal/recovery"
 	"aegis/internal/store"
@@ -89,6 +91,10 @@ func (ss *sentinelService) run(ctx context.Context) {
 
 	st := odyMgr.State()
 	ctrl := failover.NewController(st.NetMode, st.LimpHistory)
+	if ctrl.Mode() == store.ModeObserve {
+		enrollCompanionTunnelsInObserve(odyMgr)
+		st = odyMgr.State()
+	}
 	prober := &failover.RealProber{}
 
 	corePath := filepath.Join(ss.binDir, "AegisCore.exe")
@@ -573,4 +579,91 @@ func sha256OfFile(p string) (string, error) {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// enrollCompanionTunnelsInObserve discovers missing DefaultTrustedTunnelNames (e.g. happd.exe,
+// tun2proxy-bin.exe) inside already-enrolled tunnel directories while still in OBSERVE mode.
+// Never runs in NORMAL/LIMP/RECOVERING modes.
+func enrollCompanionTunnelsInObserve(odyMgr *odysseus.Manager) {
+	st := odyMgr.State()
+	if st.NetMode != store.ModeObserve {
+		return
+	}
+
+	knownNames := make(map[string]bool, len(lists.DefaultTrustedTunnelNames))
+	for _, n := range lists.DefaultTrustedTunnelNames {
+		knownNames[strings.ToLower(n)] = true
+	}
+
+	enrolledPaths := make(map[string]bool, len(st.TrustedApps))
+	dirSet := make(map[string]bool)
+	for _, a := range st.TrustedApps {
+		enrolledPaths[strings.ToLower(a.ExePath)] = true
+		d := filepath.Dir(a.ExePath)
+		dirSet[d] = true
+		parent := filepath.Dir(d)
+		if parent != "" && parent != d && parent != `C:\Program Files` && parent != `C:\Program Files (x86)` {
+			dirSet[parent] = true
+		}
+	}
+	happDir := `C:\Program Files\FlyFrogLLC\Happ`
+	if info, err := os.Stat(happDir); err == nil && info.IsDir() {
+		dirSet[happDir] = true
+	}
+
+	// Expand each candidate directory to its immediate subdirectories as well.
+	scanDirs := make(map[string]bool)
+	for d := range dirSet {
+		scanDirs[d] = true
+		if entries, err := os.ReadDir(d); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					scanDirs[filepath.Join(d, ent.Name())] = true
+				}
+			}
+		}
+	}
+
+	var additions []store.TrustedApp
+	now := time.Now().UTC()
+	for d := range scanDirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			lowName := strings.ToLower(ent.Name())
+			if !knownNames[lowName] {
+				continue
+			}
+			full := filepath.Join(d, ent.Name())
+			lowFull := strings.ToLower(full)
+			if enrolledPaths[lowFull] {
+				continue
+			}
+			sum, err := sha256OfFile(full)
+			if err != nil {
+				continue
+			}
+			enrolledPaths[lowFull] = true
+			additions = append(additions, store.TrustedApp{
+				Name:     ent.Name(),
+				ExePath:  full,
+				SHA256:   sum,
+				Enrolled: now,
+			})
+		}
+	}
+
+	if len(additions) > 0 {
+		_ = odyMgr.UpdateState(func(s *store.PersistentState) {
+			if s.NetMode != store.ModeObserve {
+				return
+			}
+			s.TrustedApps = append(s.TrustedApps, additions...)
+		})
+	}
 }
