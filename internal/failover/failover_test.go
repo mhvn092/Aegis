@@ -78,3 +78,30 @@ func TestDifferentialProbeF4AndCanaryRecovery(t *testing.T) {
 		t.Fatalf("expected canary success to restore NORMAL, got %s", m)
 	}
 }
+
+func TestParseWindowsProxyServer(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"127.0.0.1:10809", "http://127.0.0.1:10809"},
+		{"http://localhost:8080", "http://localhost:8080"},
+		{"http=127.0.0.1:10809;https=127.0.0.1:10809", "http://127.0.0.1:10809"},
+		{"https=127.0.0.1:8443;socks=127.0.0.1:10808", "http://127.0.0.1:8443"},
+		{"socks=[::1]:10808", "socks5://[::1]:10808"},
+		{"socks5=127.0.0.1:10808", "socks5://127.0.0.1:10808"},
+		{"192.168.1.50:8080", ""},
+		{"http=192.168.1.50:8080;https=192.168.1.50:8080", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		u := parseWindowsProxyServer(tc.in)
+		var got string
+		if u != nil {
+			got = u.String()
+		}
+		if got != tc.want {
+			t.Fatalf("parseWindowsProxyServer(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

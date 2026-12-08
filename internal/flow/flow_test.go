@@ -586,3 +586,57 @@ func TestTrustedTunnelAppOuterBypassWhileLoopbackStillInspected(t *testing.T) {
 		t.Fatalf("expected loopback pornhub.com to still block with BLOCK_CORE, got %+v", dec)
 	}
 }
+
+func TestTrustedTunnelLoopbackForwardingAndBrowserInspection(t *testing.T) {
+	pt := NewProcessTable()
+	const happdPID = uint32(5424)
+	const browserPID = uint32(6161)
+
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), pt, func(pid uint32) bool {
+		return pid == happdPID
+	})
+	now := time.Now()
+
+	// 1. Trusted happd.exe forwarding boards.4chan.org ClientHello on loopback 127.0.0.1:10808 -> ActionPass (Path: "TUN")
+	happdTuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 10572,
+		DstPort: 10808,
+	}
+	pt.Set(happdTuple, happdPID)
+	chanHello := buildTestTLSClientHello("boards.4chan.org", 0)
+	happdPkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 10572, 10808, 1, 1, chanHello)
+	if dec := eng.InspectPacket(happdPkt, true, now); dec.Action != ActionPass || dec.Path != "TUN" {
+		t.Fatalf("expected trusted happd.exe loopback forwarding to pass with Path=TUN, got %+v", dec)
+	}
+
+	// 2. Untrusted browser sending CONNECT pornhub.com:443 on loopback 127.0.0.1:10809 -> BLOCK_CORE
+	b1Tuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 59101,
+		DstPort: 10809,
+	}
+	pt.Set(b1Tuple, browserPID)
+	b1Pkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59101, 10809, 1, 1, []byte("CONNECT pornhub.com:443 HTTP/1.1\r\nHost: pornhub.com:443\r\n\r\n"))
+	if dec := eng.InspectPacket(b1Pkt, true, now); dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockCore {
+		t.Fatalf("expected untrusted browser pornhub CONNECT to block with BLOCK_CORE, got %+v", dec)
+	}
+
+	// 3. Untrusted browser sending CONNECT boards.4chan.org:443 on loopback 127.0.0.1:10809 -> BLOCK_MIXED_BYPASS
+	b2Tuple := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 59102,
+		DstPort: 10809,
+	}
+	pt.Set(b2Tuple, browserPID)
+	b2Pkt := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59102, 10809, 1, 1, []byte("CONNECT boards.4chan.org:443 HTTP/1.1\r\nHost: boards.4chan.org:443\r\n\r\n"))
+	if dec := eng.InspectPacket(b2Pkt, true, now); dec.Action != ActionBlockRST || dec.Verdict != lists.VerdictBlockMixedBypass {
+		t.Fatalf("expected untrusted browser boards.4chan.org CONNECT to block with BLOCK_MIXED_BYPASS, got %+v", dec)
+	}
+}

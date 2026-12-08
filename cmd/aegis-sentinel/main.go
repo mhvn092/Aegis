@@ -522,6 +522,8 @@ func (ss *sentinelService) run(ctx context.Context) {
 	defer t30s.Stop()
 	defer t60s.Stop()
 
+	proxySyncTick := 0
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -549,6 +551,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 							s.LimpHistory = ctrl.LimpHistory()
 						})
 						syncWFPForMode(newMode)
+						mode = newMode
 					}
 					_ = guard.StartServiceByName(guard.ServiceCore)
 				}
@@ -558,6 +561,11 @@ func (ss *sentinelService) run(ctx context.Context) {
 				}
 			}
 			mu.Unlock()
+
+			proxySyncTick++
+			if proxySyncTick%3 == 0 && (mode == store.ModeNormal || mode == store.ModeRecovering || mode == store.ModeLimp) {
+				_ = guard.SyncProxyBypassForMixedPlatforms(true)
+			}
 
 		case <-t30s.C:
 			mode := ctrl.Mode()

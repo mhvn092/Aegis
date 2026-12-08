@@ -88,7 +88,7 @@ func (pt *ProcessTable) RefreshFromOS() {
 }
 
 // LookupOrRefresh looks up the owning PID for a 5-tuple (or UDP source port),
-// refreshing from Windows' socket tables at most every 250ms on cache misses.
+// refreshing from Windows' socket tables at most every 50ms on cache misses.
 func (pt *ProcessTable) LookupOrRefresh(t Tuple) uint32 {
 	if pid, needRefresh := pt.lookupCached(t); pid != 0 || !needRefresh {
 		return pid
@@ -104,7 +104,7 @@ func (pt *ProcessTable) lookupCached(t Tuple) (uint32, bool) {
 	if pid == 0 && t.Proto == proto.ProtoUDP && pt.udpByPort != nil {
 		pid = pt.udpByPort[t.SrcPort]
 	}
-	needRefresh := time.Since(pt.lastRefresh) >= 250*time.Millisecond
+	needRefresh := time.Since(pt.lastRefresh) >= 50*time.Millisecond
 	pt.mu.RUnlock()
 	return pid, needRefresh
 }

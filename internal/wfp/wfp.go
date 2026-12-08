@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -68,11 +69,13 @@ var (
 	LayerALEFlowEstablishedV4 = mustGUID("af80470a-5596-4c13-9992-539e6fe57967")
 	LayerALEFlowEstablishedV6 = mustGUID("7021d2b3-dfa4-406e-afeb-6afaf7e70efd")
 
-	ConditionFlags        = mustGUID("632ce23b-5167-435c-86d7-e903684aa80c")
-	ConditionIPProtocol   = mustGUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
-	ConditionIPRemotePort = mustGUID("c35a604d-d22b-4e1a-91b4-68f674ee674b")
-	ConditionIPLocalPort  = mustGUID("0c1ba1af-5765-453f-af22-a8f791ac775b")
-	ConditionALEAppID     = mustGUID("d78e1e87-8644-4ea5-9437-d809ecefc971")
+	ConditionFlags           = mustGUID("632ce23b-5167-435c-86d7-e903684aa80c")
+	ConditionIPProtocol      = mustGUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
+	ConditionIPRemotePort    = mustGUID("c35a604d-d22b-4e1a-91b4-68f674ee674b")
+	ConditionIPLocalPort     = mustGUID("0c1ba1af-5765-453f-af22-a8f791ac775b")
+	ConditionIPRemoteAddress = mustGUID("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
+	ConditionIPLocalAddress  = mustGUID("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957")
+	ConditionALEAppID        = mustGUID("d78e1e87-8644-4ea5-9437-d809ecefc971")
 )
 
 const (
@@ -95,6 +98,7 @@ const (
 	FWP_UINT16         = 2
 	FWP_UINT32         = 3
 	FWP_BYTE_BLOB_TYPE = 12
+	FWP_V4_ADDR_MASK   = 0x100
 	FWP_RANGE_TYPE     = 0x102
 
 	FWP_CONDITION_FLAG_IS_LOOPBACK = 0x00000001
@@ -160,6 +164,17 @@ type Range0 struct {
 	ValueHigh Value0
 }
 
+// V4AddrAndMask matches Windows SDK FWP_V4_ADDR_AND_MASK (host byte order, exact size = 8 bytes).
+type V4AddrAndMask struct {
+	Addr uint32
+	Mask uint32
+}
+
+func v4ToHostUint32(a netip.Addr) uint32 {
+	v4 := a.Unmap().As4()
+	return binary.BigEndian.Uint32(v4[:])
+}
+
 type FilterCondition0 struct {
 	FieldKey       windows.GUID
 	MatchType      uint32
@@ -194,9 +209,10 @@ type Filter0 struct {
 }
 
 type Engine struct {
-	mu      sync.Mutex
-	handle  windows.Handle
-	dynamic bool
+	mu               sync.Mutex
+	handle           windows.Handle
+	dynamic          bool
+	shadowFilterKeys []windows.GUID
 }
 
 func OpenEngine(name string, dynamic bool) (*Engine, error) {
@@ -377,7 +393,7 @@ func (e *Engine) EnsureGateInstalled(sentinelExePath string) error {
 	return nil
 }
 
-// InstallDynamicPermit adds the weight-8 PERMIT-ALL filter inside a FWPM_SESSION_FLAG_DYNAMIC session (§6.1).
+// InstallDynamicPermit adds the weight-6 PERMIT-ALL filter inside a FWPM_SESSION_FLAG_DYNAMIC session (§6.1).
 // When the owning process dies, BFE automatically deletes this permit and the weight-1 BLOCK gate closes.
 func (e *Engine) InstallDynamicPermit() error {
 	e.mu.Lock()
@@ -385,10 +401,175 @@ func (e *Engine) InstallDynamicPermit() error {
 	if e.handle == 0 || !e.dynamic {
 		return fmt.Errorf("requires open dynamic wfp engine")
 	}
-	if err := e.addSimpleFilterLocked(FilterDynamicPermitV4Key, "AEGIS Dynamic Permit V4", LayerALEAuthConnectV4, 0, 8, FWP_ACTION_PERMIT, nil); err != nil {
+	if err := e.addSimpleFilterLocked(FilterDynamicPermitV4Key, "AEGIS Dynamic Permit V4", LayerALEAuthConnectV4, 0, 6, FWP_ACTION_PERMIT, nil); err != nil {
 		return err
 	}
-	return e.addSimpleFilterLocked(FilterDynamicPermitV6Key, "AEGIS Dynamic Permit V6", LayerALEAuthConnectV6, 0, 8, FWP_ACTION_PERMIT, nil)
+	return e.addSimpleFilterLocked(FilterDynamicPermitV6Key, "AEGIS Dynamic Permit V6", LayerALEAuthConnectV6, 0, 6, FWP_ACTION_PERMIT, nil)
+}
+
+var shadowPrivateRanges = []struct {
+	addr uint32
+	mask uint32
+	name string
+}{
+	{0x0A000000, 0xFF000000, "10.0.0.0/8"},
+	{0xAC100000, 0xFFF00000, "172.16.0.0/12"},
+	{0xC0A80000, 0xFFFF0000, "192.168.0.0/16"},
+	{0xA9FE0000, 0xFFFF0000, "169.254.0.0/16"},
+	{0xE0000000, 0xF0000000, "224.0.0.0/4"},
+	{0xFFFFFFFF, 0xFFFFFFFF, "255.255.255.255/32"},
+}
+
+// SyncShadowedInterfaceGuard installs dynamic WFP filters preventing untrusted apps from
+// bypassing an active VPN/TUN by binding directly to shadowed physical interface IPs (weight 7 BLOCK),
+// while permitting LAN/link-local/multicast (weight 8), DHCP (weight 8), and verified TrustedApps (weight 9).
+func (e *Engine) SyncShadowedInterfaceGuard(shadowedIPv4s []netip.Addr, trustedExePaths []string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.handle == 0 || !e.dynamic {
+		return fmt.Errorf("requires open dynamic wfp engine")
+	}
+
+	var newKeys []windows.GUID
+	newKeySet := make(map[windows.GUID]bool)
+	recordKey := func(k windows.GUID) {
+		if !newKeySet[k] {
+			newKeySet[k] = true
+			newKeys = append(newKeys, k)
+		}
+	}
+
+	for _, rawIP := range shadowedIPv4s {
+		ip := rawIP.Unmap()
+		if !ip.IsValid() || !ip.Is4() {
+			continue
+		}
+		localMask := V4AddrAndMask{
+			Addr: v4ToHostUint32(ip),
+			Mask: 0xFFFFFFFF,
+		}
+
+		// Install PERMITs first so LAN, DHCP, and TrustedApps never experience a drop window.
+		for _, r := range shadowPrivateRanges {
+			remoteMask := V4AddrAndMask{Addr: r.addr, Mask: r.mask}
+			cond := []FilterCondition0{
+				{
+					FieldKey:       ConditionIPLocalAddress,
+					MatchType:      FWP_MATCH_EQUAL,
+					ConditionValue: Value0{Type: FWP_V4_ADDR_MASK, Value: uint64(uintptr(unsafe.Pointer(&localMask)))},
+				},
+				{
+					FieldKey:       ConditionIPRemoteAddress,
+					MatchType:      FWP_MATCH_EQUAL,
+					ConditionValue: Value0{Type: FWP_V4_ADDR_MASK, Value: uint64(uintptr(unsafe.Pointer(&remoteMask)))},
+				},
+			}
+			k := deterministicShadowGUID(fmt.Sprintf("lan:%s:%s", ip.String(), r.name))
+			err := e.addSimpleFilterLocked(k, "AEGIS Shadow LAN Permit", LayerALEAuthConnectV4, 0, 8, FWP_ACTION_PERMIT, cond)
+			runtime.KeepAlive(&localMask)
+			runtime.KeepAlive(&remoteMask)
+			runtime.KeepAlive(cond)
+			if err != nil {
+				return err
+			}
+			recordKey(k)
+		}
+
+		dhcpCond := []FilterCondition0{
+			{
+				FieldKey:       ConditionIPLocalAddress,
+				MatchType:      FWP_MATCH_EQUAL,
+				ConditionValue: Value0{Type: FWP_V4_ADDR_MASK, Value: uint64(uintptr(unsafe.Pointer(&localMask)))},
+			},
+			{
+				FieldKey:       ConditionIPProtocol,
+				MatchType:      FWP_MATCH_EQUAL,
+				ConditionValue: Value0{Type: FWP_UINT8, Value: 17},
+			},
+			{
+				FieldKey:       ConditionIPRemotePort,
+				MatchType:      FWP_MATCH_EQUAL,
+				ConditionValue: Value0{Type: FWP_UINT16, Value: 67},
+			},
+		}
+		dhcpKey := deterministicShadowGUID("dhcp:" + ip.String())
+		err := e.addSimpleFilterLocked(dhcpKey, "AEGIS Shadow DHCP Permit", LayerALEAuthConnectV4, 0, 8, FWP_ACTION_PERMIT, dhcpCond)
+		runtime.KeepAlive(&localMask)
+		runtime.KeepAlive(dhcpCond)
+		if err != nil {
+			return err
+		}
+		recordKey(dhcpKey)
+
+		for _, exePath := range trustedExePaths {
+			if strings.TrimSpace(exePath) == "" {
+				continue
+			}
+			appBlob, err := getAppIDBlob(exePath)
+			if err != nil {
+				continue
+			}
+			appCond := []FilterCondition0{
+				{
+					FieldKey:       ConditionIPLocalAddress,
+					MatchType:      FWP_MATCH_EQUAL,
+					ConditionValue: Value0{Type: FWP_V4_ADDR_MASK, Value: uint64(uintptr(unsafe.Pointer(&localMask)))},
+				},
+				{
+					FieldKey:       ConditionALEAppID,
+					MatchType:      FWP_MATCH_EQUAL,
+					ConditionValue: Value0{Type: FWP_BYTE_BLOB_TYPE, Value: uint64(uintptr(unsafe.Pointer(appBlob)))},
+				},
+			}
+			appKey := deterministicShadowGUID(fmt.Sprintf("app:%s:%s", ip.String(), strings.ToLower(exePath)))
+			addErr := e.addSimpleFilterLocked(appKey, "AEGIS Shadow Tunnel Permit", LayerALEAuthConnectV4, 0, 9, FWP_ACTION_PERMIT, appCond)
+			runtime.KeepAlive(&localMask)
+			runtime.KeepAlive(appCond)
+			freeWFP(unsafe.Pointer(appBlob))
+			if addErr != nil {
+				return addErr
+			}
+			recordKey(appKey)
+		}
+
+		blockCond := []FilterCondition0{
+			{
+				FieldKey:       ConditionIPLocalAddress,
+				MatchType:      FWP_MATCH_EQUAL,
+				ConditionValue: Value0{Type: FWP_V4_ADDR_MASK, Value: uint64(uintptr(unsafe.Pointer(&localMask)))},
+			},
+		}
+		blockKey := deterministicShadowGUID("block:" + ip.String())
+		err = e.addSimpleFilterLocked(blockKey, "AEGIS Shadow Interface Block", LayerALEAuthConnectV4, 0, 7, FWP_ACTION_BLOCK, blockCond)
+		runtime.KeepAlive(&localMask)
+		runtime.KeepAlive(blockCond)
+		if err != nil {
+			return err
+		}
+		recordKey(blockKey)
+	}
+
+	for _, oldKey := range e.shadowFilterKeys {
+		if !newKeySet[oldKey] {
+			g := oldKey
+			_, _, _ = procFwpmFilterDeleteByKey0.Call(uintptr(e.handle), uintptr(unsafe.Pointer(&g)))
+		}
+	}
+	e.shadowFilterKeys = newKeys
+	return nil
+}
+
+// ClearShadowedInterfaceGuard removes all dynamic shadowed-interface guard filters.
+func (e *Engine) ClearShadowedInterfaceGuard() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.handle != 0 && e.dynamic {
+		for i := len(e.shadowFilterKeys) - 1; i >= 0; i-- {
+			g := e.shadowFilterKeys[i]
+			_, _, _ = procFwpmFilterDeleteByKey0.Call(uintptr(e.handle), uintptr(unsafe.Pointer(&g)))
+		}
+	}
+	e.shadowFilterKeys = nil
 }
 
 // PermitTrustedTunnelAppQUIC adds a weight-14 dynamic permit for a verified VPN/proxy executable on UDP/443 (§3.4, §3.6).
@@ -523,6 +704,17 @@ func freeWFP(ptr unsafe.Pointer) {
 
 func deterministicTunnelGUID(s string, ver byte) windows.GUID {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", ver, strings.ToLower(s))))
+	var g windows.GUID
+	g.Data1 = binary.LittleEndian.Uint32(sum[0:4])
+	g.Data2 = binary.LittleEndian.Uint16(sum[4:6])
+	g.Data3 = (binary.LittleEndian.Uint16(sum[6:8]) & 0x0FFF) | 0x4000
+	copy(g.Data4[:], sum[8:16])
+	g.Data4[0] = (g.Data4[0] & 0x3F) | 0x80
+	return g
+}
+
+func deterministicShadowGUID(tag string) windows.GUID {
+	sum := sha256.Sum256([]byte("shadow:" + tag))
 	var g windows.GUID
 	g.Data1 = binary.LittleEndian.Uint32(sum[0:4])
 	g.Data2 = binary.LittleEndian.Uint16(sum[4:6])

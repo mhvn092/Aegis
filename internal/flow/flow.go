@@ -367,7 +367,7 @@ func (e *Engine) InspectPacket(raw []byte, isLoopback bool, now time.Time) Decis
 	if e.isSelfSocket(pkt.Proto, pkt.SrcIP, pkt.SrcPort) || (selfPID != 0 && pid == selfPID) || pkt.DstIP == mixedFilterIP {
 		return Decision{Action: ActionPass, ProcessID: pid, Path: "PF"}
 	}
-	if !isLoopback && pid != 0 && e.trustedCheck != nil && e.trustedCheck(pid) {
+	if pid != 0 && e.trustedCheck != nil && e.trustedCheck(pid) {
 		return Decision{Action: ActionPass, ProcessID: pid, Path: "TUN"}
 	}
 

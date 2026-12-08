@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -112,7 +113,8 @@ func (cs *coreService) run(ctx context.Context) {
 		trustedPIDs = make(map[uint32]bool)
 		trustedMu.Unlock()
 	}
-	setTrusted(st.TrustedApps)
+	appliedTrustedApps := append([]store.TrustedApp(nil), st.TrustedApps...)
+	setTrusted(appliedTrustedApps)
 
 	isTrustedPID := func(pid uint32) bool {
 		if pid == 4 {
@@ -165,6 +167,8 @@ func (cs *coreService) run(ctx context.Context) {
 
 	var modeMu sync.Mutex
 	curMode := st.NetMode
+	var curFilter string
+	var curShadowKey string
 	var dynWFP *wfp.Engine
 	var hNet *windivert.Handle
 	var hFlow *windivert.Handle
@@ -201,11 +205,15 @@ func (cs *coreService) run(ctx context.Context) {
 		defer modeMu.Unlock()
 
 		engine.SetObserveOnly(newMode == store.ModeObserve)
-		setTrusted(apps)
+		trustedChanged := !trustedAppsEqual(appliedTrustedApps, apps)
+		if trustedChanged {
+			setTrusted(apps)
+		}
 
 		// Manage dynamic WFP permit session (§6.1)
 		needPermit := newMode == store.ModeNormal || newMode == store.ModeRecovering
 		if needPermit {
+			dynWFPNewlyOpened := false
 			if dynWFP == nil {
 				w, err := wfp.OpenEngine("AegisCore Dynamic Permit", true)
 				if err != nil {
@@ -215,10 +223,11 @@ func (cs *coreService) run(ctx context.Context) {
 					_ = w.Close()
 				} else {
 					dynWFP = w
+					dynWFPNewlyOpened = true
 					setDynWFPErr("")
 				}
 			}
-			if dynWFP != nil {
+			if dynWFP != nil && (dynWFPNewlyOpened || trustedChanged) {
 				for _, a := range apps {
 					_ = dynWFP.PermitTrustedTunnelAppQUIC(a.ExePath)
 				}
@@ -229,6 +238,10 @@ func (cs *coreService) run(ctx context.Context) {
 				dynWFP = nil
 			}
 			setDynWFPErr("")
+			curShadowKey = ""
+		}
+		if trustedChanged {
+			appliedTrustedApps = append([]store.TrustedApp(nil), apps...)
 		}
 
 		// Manage targeted local HTTPS path filter for mixed platforms (Reddit & 4chan)
@@ -261,9 +274,33 @@ func (cs *coreService) run(ctx context.Context) {
 			pfServer = nil
 		}
 
-		// Manage WinDivert handles (restart if switching OBSERVE <-> NORMAL)
+		// Manage WinDivert handles (restart if switching OBSERVE <-> NORMAL or active TUN interface changes)
 		needDivert := newMode == store.ModeObserve || newMode == store.ModeNormal || newMode == store.ModeRecovering
-		if (needDivert && hNet == nil) || (newMode != curMode && hNet != nil) {
+		var flags uint64
+		if newMode == store.ModeObserve {
+			flags = windivert.FlagSniff | windivert.FlagRecvOnly
+		}
+
+		var topo windivert.TunnelTopology
+		desiredFilter := windivert.NetworkFilter
+		desiredShadowKey := ""
+		if needPermit {
+			topo = windivert.DetectTunnelTopology()
+			if len(topo.ActiveTunIfIdxs) > 0 && len(topo.ShadowedIPv4s) > 0 {
+				desiredFilter = windivert.BuildNetworkFilter(topo.ActiveTunIfIdxs)
+				desiredShadowKey = topo.Key() + "|" + trustedAppsKey(apps)
+			}
+		}
+
+		reopenDivert := (needDivert && hNet == nil) ||
+			(!needDivert && hNet != nil) ||
+			(newMode != curMode && hNet != nil) ||
+			(needDivert && hNet != nil && desiredFilter != curFilter)
+
+		syncWinDivert := func(scopeEvent string) {
+			if !reopenDivert {
+				return
+			}
 			if pktLoopCancel != nil {
 				pktLoopCancel()
 				pktLoopCancel = nil
@@ -276,32 +313,62 @@ func (cs *coreService) run(ctx context.Context) {
 				_ = hFlow.Close()
 				hFlow = nil
 			}
-			if needDivert {
-				var flags uint64
-				if newMode == store.ModeObserve {
-					flags = windivert.FlagSniff | windivert.FlagRecvOnly
-				}
-				var openErr error
-				_ = guard.EnsureWinDivertServiceEnabled(filepath.Join(cs.binDir, "WinDivert64.sys"))
-				hFlow, _ = windivert.Open(windivert.FlowFilter, windivert.LayerFlow, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
-				hNet, openErr = windivert.Open(windivert.NetworkFilter, windivert.LayerNetwork, windivert.PriorityLowest, flags)
-				if openErr != nil {
-					setDriverErr(openErr.Error())
-					log.Printf("WinDivertOpen error: %v", openErr)
-					_, _ = ipc.Call(ipc.PipeHydra, ipc.Request{
-						Command:      "hydra-ping",
-						DriverFailed: true,
-						DriverError:  openErr.Error(),
-					}, 2*time.Second)
+			curFilter = ""
+			if !needDivert {
+				return
+			}
+			var openErr error
+			_ = guard.EnsureWinDivertServiceEnabled(filepath.Join(cs.binDir, "WinDivert64.sys"))
+			hFlow, _ = windivert.Open(windivert.FlowFilter, windivert.LayerFlow, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
+			hNet, openErr = windivert.Open(desiredFilter, windivert.LayerNetwork, windivert.PriorityLowest, flags)
+			if openErr != nil {
+				setDriverErr(openErr.Error())
+				log.Printf("WinDivertOpen error: %v", openErr)
+				_, _ = ipc.Call(ipc.PipeHydra, ipc.Request{
+					Command:      "hydra-ping",
+					DriverFailed: true,
+					DriverError:  openErr.Error(),
+				}, 2*time.Second)
+				return
+			}
+			curFilter = desiredFilter
+			setDriverErr("")
+			procTable.RefreshFromOS()
+			if scopeEvent != "" {
+				engine.RecordExternalEvent("tun-scope", "", scopeEvent, false, false)
+			}
+			pCtx, pCancel := context.WithCancel(ctx)
+			pktLoopCancel = pCancel
+			if hFlow != nil {
+				go runFlowLoop(pCtx, hFlow, procTable)
+			}
+			go runPacketLoop(pCtx, hNet, engine, flags != 0)
+		}
+
+		// Transition ordering:
+		// - Entering/updating shadowed TUN mode: install shadow WFP guard BEFORE scoping WinDivert.
+		// - Leaving shadowed TUN mode: restore WinDivert to all interfaces BEFORE clearing shadow WFP guard.
+		if desiredShadowKey != "" {
+			if dynWFP != nil && desiredShadowKey != curShadowKey {
+				if err := dynWFP.SyncShadowedInterfaceGuard(topo.ShadowedIPv4s, trustedAppExePaths(apps)); err != nil {
+					setDynWFPErr(err.Error())
 				} else {
-					setDriverErr("")
-					pCtx, pCancel := context.WithCancel(ctx)
-					pktLoopCancel = pCancel
-					if hFlow != nil {
-						go runFlowLoop(pCtx, hFlow, procTable)
-					}
-					go runPacketLoop(pCtx, hNet, engine, flags != 0)
+					setDynWFPErr("")
+					curShadowKey = desiredShadowKey
 				}
+			}
+			syncWinDivert(fmt.Sprintf("ifIdx=%v shadow=%v", topo.ActiveTunIfIdxs, topo.ShadowedIPv4s))
+		} else {
+			scopeMsg := ""
+			if curShadowKey != "" {
+				scopeMsg = "all-interfaces"
+			}
+			syncWinDivert(scopeMsg)
+			if curShadowKey != "" {
+				if dynWFP != nil {
+					dynWFP.ClearShadowedInterfaceGuard()
+				}
+				curShadowKey = ""
 			}
 		}
 		curMode = newMode
@@ -506,6 +573,37 @@ func hashFile(path string) (string, error) {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func trustedAppExePaths(apps []store.TrustedApp) []string {
+	paths := make([]string, 0, len(apps))
+	for _, a := range apps {
+		if strings.TrimSpace(a.ExePath) != "" {
+			paths = append(paths, a.ExePath)
+		}
+	}
+	return paths
+}
+
+func trustedAppsKey(apps []store.TrustedApp) string {
+	parts := make([]string, 0, len(apps))
+	for _, a := range apps {
+		parts = append(parts, strings.ToLower(a.ExePath)+"="+strings.ToLower(a.SHA256))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+func trustedAppsEqual(a, b []store.TrustedApp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i].ExePath, b[i].ExePath) || !strings.EqualFold(a[i].SHA256, b[i].SHA256) {
+			return false
+		}
+	}
+	return true
 }
 
 var _ = unsafe.Sizeof(0)

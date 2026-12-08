@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -225,22 +226,78 @@ func readLoopbackProxyFromKey(root registry.Key, subKey string) *url.URL {
 	if err != nil || srv == "" {
 		return nil
 	}
-	if !hasScheme(srv) {
-		srv = "http://" + srv
-	}
-	u, err := url.Parse(srv)
-	if err != nil {
+	return parseWindowsProxyServer(srv)
+}
+
+func parseWindowsProxyServer(srv string) *url.URL {
+	srv = strings.TrimSpace(srv)
+	if srv == "" {
 		return nil
 	}
-	h := u.Hostname()
-	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
-		return u
+
+	parseLoopbackURL := func(raw, defaultScheme string) *url.URL {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil
+		}
+		if !hasScheme(raw) {
+			if defaultScheme == "" {
+				defaultScheme = "http"
+			}
+			raw = defaultScheme + "://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil
+		}
+		h := strings.ToLower(u.Hostname())
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			return u
+		}
+		return nil
+	}
+
+	if !strings.Contains(srv, ";") && !strings.Contains(srv, "=") {
+		return parseLoopbackURL(srv, "http")
+	}
+
+	// Windows per-protocol form: "http=127.0.0.1:10809;https=127.0.0.1:10809;socks=127.0.0.1:10808"
+	byProto := make(map[string]string)
+	for _, part := range strings.Split(srv, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			continue
+		}
+		protoName := strings.ToLower(strings.TrimSpace(part[:eq]))
+		addr := strings.TrimSpace(part[eq+1:])
+		if protoName != "" && addr != "" {
+			byProto[protoName] = addr
+		}
+	}
+	for _, cand := range []struct {
+		key    string
+		scheme string
+	}{
+		{"http", "http"},
+		{"https", "http"},
+		{"socks5", "socks5"},
+		{"socks", "socks5"},
+	} {
+		if raw, ok := byProto[cand.key]; ok {
+			if u := parseLoopbackURL(raw, cand.scheme); u != nil {
+				return u
+			}
+		}
 	}
 	return nil
 }
 
 func hasScheme(s string) bool {
-	return len(s) > 7 && (s[:7] == "http://" || s[:8] == "https://" || s[:6] == "socks5")
+	return len(s) > 7 && (strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "socks5://") || strings.HasPrefix(s, "socks://"))
 }
 
 // Controller manages Sentinel's §7.2 failover state machine.

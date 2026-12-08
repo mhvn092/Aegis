@@ -1,6 +1,7 @@
 package wfp
 
 import (
+	"net/netip"
 	"testing"
 	"unsafe"
 )
@@ -66,5 +67,24 @@ func TestWFPConstantsAndRangeABI(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(ByteBlob{}); got != 16 {
 		t.Fatalf("ByteBlob size = %d, want 16", got)
+	}
+	if FWP_V4_ADDR_MASK != 0x100 {
+		t.Fatalf("FWP_V4_ADDR_MASK = 0x%x, want 0x100", FWP_V4_ADDR_MASK)
+	}
+	if got := unsafe.Sizeof(V4AddrAndMask{}); got != 8 {
+		t.Fatalf("V4AddrAndMask size = %d, want 8", got)
+	}
+	if got := v4ToHostUint32(netip.MustParseAddr("192.168.100.2")); got != 0xC0A86402 {
+		t.Fatalf("v4ToHostUint32(192.168.100.2) = 0x%08x, want 0xC0A86402", got)
+	}
+}
+
+func TestDeterministicShadowGUIDNoCollision(t *testing.T) {
+	a := deterministicShadowGUID("block:192.168.100.2")
+	b := deterministicShadowGUID("dhcp:192.168.100.2")
+	c := deterministicShadowGUID("app:192.168.100.2:c:\\program files\\flyfrogllc\\happ\\happd.exe")
+	d := deterministicShadowGUID("lan:192.168.100.2:192.168.0.0/16")
+	if a == b || a == c || a == d || b == c || b == d || c == d {
+		t.Fatalf("shadow GUID collision: %v %v %v %v", a, b, c, d)
 	}
 }
