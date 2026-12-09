@@ -735,3 +735,22 @@ func TestPostProxyModerateISNJumpAndOverlappingRetransmit(t *testing.T) {
 		t.Fatalf("expected diagnostic handshake timeout reason, got %+v", decTO)
 	}
 }
+
+func TestPostProxyGapResyncsInsteadOfStalling(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+	req := []byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	if dec := eng.InspectPacket(buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59401, 10809, 100, 1, req), true, now); dec.Action != ActionPass {
+		t.Fatalf("expected CONNECT pass, got %+v", dec)
+	}
+	// Data arrives 1506 bytes past the consumed CONNECT prefix (earlier bytes never buffered).
+	gap := uint32(100 + len(req) + 1506)
+	dec := eng.InspectPacket(buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59401, 10809, gap, 1, []byte{0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5}), true, now)
+	if dec.Action != ActionPass {
+		t.Fatalf("expected gap segment to pass, got %+v", dec)
+	}
+	dec = eng.InspectPacket(buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59401, 10809, gap+10, 1, []byte{9, 9, 9}), true, now.Add(5*time.Second))
+	if dec.Action != ActionPass {
+		t.Fatalf("expected no handshake timeout after resync, got %+v", dec)
+	}
+}

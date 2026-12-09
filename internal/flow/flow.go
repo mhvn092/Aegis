@@ -592,6 +592,12 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 		f.decoys = nil
 		rel = 0
 	}
+	if (f.state == StatePostProxy || f.state == StateSOCKS5Request) && len(f.stream) == 0 && rel > 0 {
+		// Bytes between baseSeq and this segment were already forwarded without being buffered
+		// (e.g. proxy-stage bytes). Waiting for them would stall until handshake timeout; resync.
+		f.baseSeq = pkt.TCPSeq
+		rel = 0
+	}
 	if rel < 0 {
 		// Segment precedes current baseSeq (e.g. retransmission of already-consumed SOCKS5/CONNECT prefix, or pre-base segment).
 		shift := -rel
