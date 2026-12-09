@@ -40,7 +40,6 @@ Reddit and 4chan DNS is steered to a local HTTPS path filter on `127.0.0.1:443` 
 ## VPN / TUN Coexistence (e.g. Happ, xray)
 - AEGIS auto-detects the active TUN default-route adapter and scopes WinDivert to loopback + that adapter, with a matching WFP guard for the shadowed physical NIC, so the VPN's outer tunnel is never re-injected.
 - Trusted tunnel cores are auto-enrolled at install (`aegis-rescue.exe --init-install`); their loopback forwarding is exempt while browser/app traffic into the proxy is still inspected.
-- Note: the VPN itself typically adds ~2–3 s per new HTTPS connection; this is independent of AEGIS (verify with `aegis pause`/maintenance benchmarks).
 
 ## Emergency Code (single-use)
 `aegis-rescue.exe --init-install` generates the code (type it back to confirm). Using it to pause (`--action pause`, 2 h MAINTENANCE) **consumes** it; run `--init-install` again to generate a new one. Updating while sealed requires a pause first:
