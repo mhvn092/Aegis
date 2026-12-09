@@ -576,6 +576,16 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 	}
 
 	rel := int(int32(pkt.TCPSeq - f.baseSeq))
+	if f.state == StatePostProxy && len(f.stream) == 0 && (rel < -65536 || rel > 65536) {
+		// Stale post-proxy entry collided with a new connection's ISN on port reuse.
+		f.state = StateNew
+		f.flightStart = now
+		f.baseSeq = pkt.TCPSeq
+		f.held = nil
+		f.present = nil
+		f.decoys = nil
+		rel = 0
+	}
 	if rel < 0 {
 		// Segment precedes current baseSeq (e.g. retransmission of already-consumed SOCKS5/CONNECT prefix, or pre-base segment).
 		shift := -rel
@@ -723,6 +733,10 @@ func (e *Engine) advanceFlowStateLocked(f *tcpFlow, pkt proto.PacketInfo, contig
 					return Decision{Action: ActionPass, ProcessID: f.pid, Path: pathLabel}
 				}
 				return Decision{Action: ActionHold, ProcessID: f.pid, Path: pathLabel}
+			}
+			if st == proto.StatusNotApplicable {
+				f.state = StateAllowed
+				return e.allowFlowLocked(f, obs, "", lists.VerdictAllow, "non-http stream", pathLabel, now)
 			}
 			if st == proto.StatusMalformed {
 				return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, "malformed http request", pathLabel, now)
@@ -933,6 +947,14 @@ func (e *Engine) blockFlowLocked(f *tcpFlow, pkt proto.PacketInfo, obs bool, dom
 		return Decision{Action: ActionBlockRST, ReplyPacket: rst, Domain: domain, Verdict: verdict, Reason: reason, ProcessID: f.pid, Path: pathLabel}
 	}
 	return Decision{Action: ActionBlockDrop, Domain: domain, Verdict: verdict, Reason: reason, ProcessID: f.pid, Path: pathLabel}
+}
+
+func (e *Engine) DeleteFlowIfOlder(t Tuple, createdBefore time.Time) {
+	e.mu.Lock()
+	if f, ok := e.flows[t]; ok && !f.createdAt.After(createdBefore) {
+		delete(e.flows, t)
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) PruneExpired(now time.Time) {

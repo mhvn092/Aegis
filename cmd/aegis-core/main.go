@@ -340,7 +340,7 @@ func (cs *coreService) run(ctx context.Context) {
 			pCtx, pCancel := context.WithCancel(ctx)
 			pktLoopCancel = pCancel
 			if hFlow != nil {
-				go runFlowLoop(pCtx, hFlow, procTable)
+				go runFlowLoop(pCtx, hFlow, procTable, engine)
 			}
 			go runPacketLoop(pCtx, hNet, engine, flags != 0)
 		}
@@ -456,7 +456,7 @@ func (cs *coreService) run(ctx context.Context) {
 	}
 }
 
-func runFlowLoop(ctx context.Context, h *windivert.Handle, pt *flow.ProcessTable) {
+func runFlowLoop(ctx context.Context, h *windivert.Handle, pt *flow.ProcessTable, eng *flow.Engine) {
 	pktBuf := make([]byte, 128)
 	var addr windivert.Address
 	for {
@@ -482,6 +482,9 @@ func runFlowLoop(ctx context.Context, h *windivert.Handle, pt *flow.ProcessTable
 			pt.Set(t, fd.ProcessId)
 		} else if addr.Event() == windivert.EventFlowDeleted {
 			pt.Delete(t)
+			if eng != nil {
+				eng.DeleteFlowIfOlder(t, time.Now().Add(-25*time.Millisecond))
+			}
 		}
 	}
 }
@@ -595,15 +598,7 @@ func trustedAppsKey(apps []store.TrustedApp) string {
 }
 
 func trustedAppsEqual(a, b []store.TrustedApp) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !strings.EqualFold(a[i].ExePath, b[i].ExePath) || !strings.EqualFold(a[i].SHA256, b[i].SHA256) {
-			return false
-		}
-	}
-	return true
+	return trustedAppsKey(a) == trustedAppsKey(b)
 }
 
 var _ = unsafe.Sizeof(0)

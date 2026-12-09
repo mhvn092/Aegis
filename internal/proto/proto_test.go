@@ -98,6 +98,25 @@ func TestParseHTTPAndSOCKS5(t *testing.T) {
 		t.Fatalf("unexpected HTTP parse: st=%v req=%+v", st, parsed)
 	}
 
+	// Single-byte method prefixes must not trigger LooksLikeHTTP
+	if LooksLikeHTTP([]byte("P")) || LooksLikeHTTP([]byte("G")) || LooksLikeHTTP([]byte("POST")) {
+		t.Fatalf("LooksLikeHTTP should require trailing space after method")
+	}
+	if !LooksLikeHTTP([]byte("CONNECT ")) || !LooksLikeHTTP([]byte("GET ")) {
+		t.Fatalf("LooksLikeHTTP should match complete method + space")
+	}
+
+	// Non-HTTP streams starting with HTTP method words must yield StatusNotApplicable immediately
+	for _, nonHTTP := range [][]byte{
+		[]byte("GET not_http\nmore"),
+		[]byte("POST \x00\x01\x02"),
+		append([]byte("POST "), make([]byte, 4100)...),
+	} {
+		if _, st := ParseHTTPRequest(nonHTTP); st != StatusNotApplicable {
+			t.Fatalf("expected StatusNotApplicable for %q, got %v", nonHTTP[:min(len(nonHTTP), 24)], st)
+		}
+	}
+
 	// SOCKS5 greeting + domain CONNECT
 	var s5 []byte
 	s5 = append(s5, 0x05, 0x01, 0x00) // greeting

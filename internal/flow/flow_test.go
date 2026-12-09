@@ -640,3 +640,57 @@ func TestTrustedTunnelLoopbackForwardingAndBrowserInspection(t *testing.T) {
 		t.Fatalf("expected untrusted browser boards.4chan.org CONNECT to block with BLOCK_MIXED_BYPASS, got %+v", dec)
 	}
 }
+
+func TestLoopbackPortReuseAndNonHTTPPrefixPasses(t *testing.T) {
+	eng := NewEngine(classify.NewClassifier(nil, nil, nil), nil, nil)
+	now := time.Now()
+
+	// 1. DeleteFlowIfOlder removes closed flow before ephemeral port reuse while sparing brand-new flows
+	t1 := Tuple{
+		Proto:   proto.ProtoTCP,
+		SrcIP:   netip.MustParseAddr("127.0.0.1"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 59200,
+		DstPort: 10809,
+	}
+	pBad := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59200, 10809, 100, 1, []byte("CONNECT pornhub.com:443 HTTP/1.1\r\nHost: pornhub.com:443\r\n\r\n"))
+	if dec := eng.InspectPacket(pBad, true, now); dec.Action != ActionBlockRST {
+		t.Fatalf("expected initial pornhub CONNECT to block, got %+v", dec)
+	}
+	// Too recent (createdAt == now > now-25ms) -> spared if racing EventFlowDeleted
+	eng.DeleteFlowIfOlder(t1, now.Add(-25*time.Millisecond))
+	pBlockedReuse := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59200, 10809, 200, 1, []byte("CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n"))
+	if dec := eng.InspectPacket(pBlockedReuse, true, now); dec.Action != ActionBlockRST {
+		t.Fatalf("expected flow newer than cutoff not to be deleted, got %+v", dec)
+	}
+	// Closed >25ms later -> cleared cleanly so reused port works for Google
+	eng.DeleteFlowIfOlder(t1, now.Add(50*time.Millisecond))
+	if dec := eng.InspectPacket(pBlockedReuse, true, now.Add(60*time.Millisecond)); dec.Action != ActionPass {
+		t.Fatalf("expected reused port after DeleteFlowIfOlder to pass Google CONNECT, got %+v", dec)
+	}
+
+	// 2. ISN jump on StatePostProxy port reuse resets cleanly instead of overflowing stream buffer
+	pConn := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59201, 10809, 500, 1, []byte("CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n"))
+	if dec := eng.InspectPacket(pConn, true, now); dec.Action != ActionPass {
+		t.Fatalf("expected CONNECT pass, got %+v", dec)
+	}
+	pReusedISN := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59201, 10809, 900000000, 1, []byte("CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n"))
+	if dec := eng.InspectPacket(pReusedISN, true, now.Add(time.Second)); dec.Action != ActionPass {
+		t.Fatalf("expected StatePostProxy ISN jump reset to pass new CONNECT, got %+v", dec)
+	}
+
+	// 3. Non-HTTP IPC streams starting with "P" or "GET " pass cleanly instead of handshake timeout
+	p1 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59202, 4911, 1, 1, []byte("P"))
+	if dec := eng.InspectPacket(p1, true, now); dec.Action != ActionHold {
+		t.Fatalf("expected 1-byte 'P' to hold briefly in StateNew, got %+v", dec)
+	}
+	p2 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59202, 4911, 2, 1, []byte("\x00\x01\x02"))
+	if dec := eng.InspectPacket(p2, true, now); dec.Action != ActionPass || len(dec.HeldPackets) != 2 {
+		t.Fatalf("expected non-HTTP IPC after 'P' to release 2 packets, got %+v", dec)
+	}
+
+	pGetText := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59203, 4911, 1, 1, []byte("GET custom_ipc_cmd\npayload"))
+	if dec := eng.InspectPacket(pGetText, true, now); dec.Action != ActionPass || dec.Reason != "non-http stream" {
+		t.Fatalf("expected non-HTTP 'GET ' line to pass as non-http stream, got %+v", dec)
+	}
+}

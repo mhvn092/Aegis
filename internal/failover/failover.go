@@ -161,7 +161,7 @@ func (p *RealProber) RunRound(ctx context.Context) ProbeReport {
 }
 
 func probeOnce(ctx context.Context, targetURL string, localPort int, proxyURL *url.URL) error {
-	dialer := &net.Dialer{Timeout: 4 * time.Second}
+	dialer := &net.Dialer{Timeout: 6 * time.Second}
 	if localPort > 0 {
 		dialer.LocalAddr = &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0), Port: localPort}
 	}
@@ -174,7 +174,7 @@ func probeOnce(ctx context.Context, targetURL string, localPort int, proxyURL *u
 	}
 	defer tr.CloseIdleConnections()
 
-	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	client := &http.Client{Transport: tr, Timeout: 8 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err

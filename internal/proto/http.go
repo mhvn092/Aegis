@@ -25,18 +25,33 @@ type HTTPRequest struct {
 	HeaderBytes int
 }
 
-// LooksLikeHTTP returns true if buf begins with or is a valid prefix of an HTTP method.
+// LooksLikeHTTP returns true if buf begins with an HTTP request method followed by a space.
 func LooksLikeHTTP(buf []byte) bool {
 	if len(buf) == 0 {
 		return false
 	}
 	s := string(buf)
 	for _, m := range httpMethods {
-		if len(s) < len(m) {
-			if strings.HasPrefix(m, s) {
-				return true
-			}
-		} else if strings.HasPrefix(s, m) {
+		if strings.HasPrefix(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPMethodPrefix(buf []byte) bool {
+	s := string(buf)
+	for _, m := range httpMethods {
+		if len(s) < len(m) && strings.HasPrefix(m, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsBinaryControl(buf []byte) bool {
+	for _, b := range buf {
+		if b < 0x20 && b != '\r' && b != '\n' && b != '\t' {
 			return true
 		}
 	}
@@ -62,14 +77,19 @@ func ParseHTTPRequest(buf []byte) (HTTPRequest, ParseStatus) {
 	}
 
 	if hdrEnd < 0 {
-		if !LooksLikeHTTP(buf) && !bytes.Contains(buf, []byte("HTTP/")) {
-			// Check first line before deciding malformed vs need more.
-			if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
-				return req, StatusMalformed
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			line0 := strings.TrimRight(string(buf[:nl]), "\r")
+			parts := strings.SplitN(line0, " ", 3)
+			if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/") {
+				return req, StatusNotApplicable
 			}
-			if len(buf) > 16 {
-				return req, StatusMalformed
-			}
+			return req, StatusNeedMore
+		}
+		if len(buf) > 4096 || containsBinaryControl(buf) {
+			return req, StatusNotApplicable
+		}
+		if !LooksLikeHTTP(buf) && !isHTTPMethodPrefix(buf) {
+			return req, StatusNotApplicable
 		}
 		return req, StatusNeedMore
 	}
