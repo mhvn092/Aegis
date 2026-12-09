@@ -2,6 +2,7 @@ package flow
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -563,7 +564,11 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 
 	// Check timeout on active buffered flight (§3.3: fail-closed)
 	if len(f.stream) > 0 && now.Sub(f.flightStart) > HandshakeTimeout && f.state != StateNew {
-		return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, "handshake timeout", pathLabel, now)
+		contig := contiguousPrefixLen(f.present)
+		relCur := int(int32(pkt.TCPSeq - f.baseSeq))
+		reason := fmt.Sprintf("handshake timeout (st=%d p=%d->%d len=%d c=%d rel=%d pfx=%s)",
+			f.state, pkt.SrcPort, pkt.DstPort, len(f.stream), contig, relCur, streamPreviewHex(f.stream, f.present, 8))
+		return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, reason, pathLabel, now)
 	}
 	if len(f.stream) == 0 {
 		f.flightStart = now
@@ -575,8 +580,9 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 		f.baseSeqSet = true
 	}
 
+	payload := pkt.Payload
 	rel := int(int32(pkt.TCPSeq - f.baseSeq))
-	if f.state == StatePostProxy && len(f.stream) == 0 && (rel < -65536 || rel > 65536) {
+	if (f.state == StatePostProxy || f.state == StateSOCKS5Request) && len(f.stream) == 0 && (rel < -MaxStreamBufBytes || rel > MaxStreamBufBytes) {
 		// Stale post-proxy entry collided with a new connection's ISN on port reuse.
 		f.state = StateNew
 		f.flightStart = now
@@ -599,19 +605,25 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 			f.present = newPresent
 			f.baseSeq = pkt.TCPSeq
 			rel = 0
+		} else if shift < len(payload) {
+			// Retransmitted prefix overlapping unconsumed post-baseSeq bytes: trim already-consumed prefix.
+			payload = payload[shift:]
+			rel = 0
 		} else {
 			return Decision{Action: ActionPass, ProcessID: f.pid, Path: pathLabel}
 		}
 	}
-	if rel+len(pkt.Payload) > MaxStreamBufBytes {
+	if rel+len(payload) > MaxStreamBufBytes {
 		if f.state == StateNew {
 			f.state = StateAllowed
 			return Decision{Action: ActionPass, ProcessID: f.pid, Path: pathLabel}
 		}
-		return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, "stream buffer overflow", pathLabel, now)
+		reason := fmt.Sprintf("stream buffer overflow (st=%d p=%d->%d len=%d rel=%d plen=%d)",
+			f.state, pkt.SrcPort, pkt.DstPort, len(f.stream), rel, len(payload))
+		return e.blockFlowLocked(f, pkt, obs, "", lists.VerdictBlockMalformed, reason, pathLabel, now)
 	}
 
-	end := rel + len(pkt.Payload)
+	end := rel + len(payload)
 	if end > len(f.stream) {
 		grow := end - len(f.stream)
 		f.stream = append(f.stream, make([]byte, grow)...)
@@ -620,21 +632,21 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 
 	// Detect overlapping/conflicting decoy bytes (e.g. GoodbyeDPI/zapret)
 	conflict := false
-	for i := 0; i < len(pkt.Payload); i++ {
-		if f.present[rel+i] && f.stream[rel+i] != pkt.Payload[i] {
+	for i := 0; i < len(payload); i++ {
+		if f.present[rel+i] && f.stream[rel+i] != payload[i] {
 			conflict = true
 			break
 		}
 	}
 	if conflict {
-		f.decoys = append(f.decoys, append([]byte(nil), pkt.Payload...))
+		f.decoys = append(f.decoys, append([]byte(nil), payload...))
 		// Classify decoy buffer immediately if it contains a standalone handshake
-		if d := e.inspectCandidateBytes(pkt.Payload, isLoopback); d != nil && d.Verdict.IsBlocked() {
+		if d := e.inspectCandidateBytes(payload, isLoopback); d != nil && d.Verdict.IsBlocked() {
 			return e.blockFlowLocked(f, pkt, obs, d.Normalized, d.Verdict, "decoy handshake blocked: "+d.Reason, pathLabel, now)
 		}
 	} else {
-		for i := 0; i < len(pkt.Payload); i++ {
-			f.stream[rel+i] = pkt.Payload[i]
+		for i := 0; i < len(payload); i++ {
+			f.stream[rel+i] = payload[i]
 			f.present[rel+i] = true
 		}
 	}
@@ -647,10 +659,7 @@ func (e *Engine) inspectTCP(pkt proto.PacketInfo, tuple Tuple, pid uint32, isLoo
 	}
 
 	// Contiguous prefix length from offset 0
-	contigLen := 0
-	for contigLen < len(f.present) && f.present[contigLen] {
-		contigLen++
-	}
+	contigLen := contiguousPrefixLen(f.present)
 	if contigLen == 0 {
 		if obs {
 			return Decision{Action: ActionPass, ProcessID: f.pid, Path: pathLabel}
@@ -975,6 +984,32 @@ func couldBeHTTPPrefix(b []byte) bool {
 		}
 	}
 	return false
+}
+
+func contiguousPrefixLen(present []bool) int {
+	n := 0
+	for n < len(present) && present[n] {
+		n++
+	}
+	return n
+}
+
+func streamPreviewHex(stream []byte, present []bool, maxBytes int) string {
+	if len(stream) == 0 {
+		return ""
+	}
+	limit := minInt(len(stream), maxBytes)
+	out := make([]byte, 0, limit*2)
+	const hexChars = "0123456789abcdef"
+	for i := 0; i < limit; i++ {
+		if i < len(present) && !present[i] {
+			out = append(out, '_', '_')
+			continue
+		}
+		b := stream[i]
+		out = append(out, hexChars[b>>4], hexChars[b&0x0F])
+	}
+	return string(out)
 }
 
 func minInt(a, b int) int {

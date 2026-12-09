@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -692,5 +693,45 @@ func TestLoopbackPortReuseAndNonHTTPPrefixPasses(t *testing.T) {
 	pGetText := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59203, 4911, 1, 1, []byte("GET custom_ipc_cmd\npayload"))
 	if dec := eng.InspectPacket(pGetText, true, now); dec.Action != ActionPass || dec.Reason != "non-http stream" {
 		t.Fatalf("expected non-HTTP 'GET ' line to pass as non-http stream, got %+v", dec)
+	}
+}
+
+func TestPostProxyModerateISNJumpAndOverlappingRetransmit(t *testing.T) {
+	c := classify.NewClassifier([]string{"pornhub.com"}, nil, nil)
+	eng := NewEngine(c, nil, nil)
+	now := time.Now()
+
+	// 1. Moderate ISN jump (> MaxStreamBufBytes=16384, < 65536) on StatePostProxy port reuse resets cleanly
+	req := []byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	p1 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59301, 10809, 1000, 1, req)
+	if dec := eng.InspectPacket(p1, true, now); dec.Action != ActionPass {
+		t.Fatalf("expected initial CONNECT pass, got %+v", dec)
+	}
+	pJump := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59301, 10809, 1000+uint32(len(req))+20000, 1, req)
+	if dec := eng.InspectPacket(pJump, true, now.Add(time.Second)); dec.Action != ActionPass {
+		t.Fatalf("expected 20KB ISN jump reset on StatePostProxy to pass new CONNECT, got %+v", dec)
+	}
+
+	// 2. Overlapping retransmission spanning consumed prefix + post-baseSeq ClientHello still inspects SNI
+	p2 := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59302, 10809, 500, 1, req)
+	if dec := eng.InspectPacket(p2, true, now); dec.Action != ActionPass {
+		t.Fatalf("expected CONNECT pass, got %+v", dec)
+	}
+	ch := buildTestTLSClientHello("www.pornhub.com", 0)
+	combined := append(append([]byte(nil), req[len(req)-10:]...), ch...)
+	pOverlap := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59302, 10809, 500+uint32(len(req))-10, 1, combined)
+	if dec := eng.InspectPacket(pOverlap, true, now); dec.Action != ActionBlockRST || dec.Domain != "www.pornhub.com" {
+		t.Fatalf("expected overlapping retransmit+ClientHello for pornhub to block, got %+v", dec)
+	}
+
+	// 3. Handshake timeout reason includes diagnostic state/port/prefix metadata
+	pPartial := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59303, 10809, 100, 1, ch[:20])
+	if dec := eng.InspectPacket(pPartial, true, now); dec.Action != ActionHold {
+		t.Fatalf("expected partial ClientHello hold, got %+v", dec)
+	}
+	pRetry := buildIPv4TCPPacket("127.0.0.1", "127.0.0.1", 59303, 10809, 100, 1, ch[:20])
+	decTO := eng.InspectPacket(pRetry, true, now.Add(HandshakeTimeout+time.Second))
+	if decTO.Action != ActionBlockRST || !strings.Contains(decTO.Reason, "handshake timeout (st=") || !strings.Contains(decTO.Reason, "p=59303->10809") {
+		t.Fatalf("expected diagnostic handshake timeout reason, got %+v", decTO)
 	}
 }
