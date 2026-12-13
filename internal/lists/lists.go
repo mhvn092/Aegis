@@ -450,5 +450,6 @@ var DefaultTrustedTunnelNames = []string{
 	"psiphon3.exe",
 	"psiphon-tunnel-core.exe",
 	"openvpn.exe",
+	"OpenVPNConnect.exe",
 	"wireguard.exe",
 }

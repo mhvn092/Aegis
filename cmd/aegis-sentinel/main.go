@@ -28,7 +28,6 @@ import (
 	"aegis/internal/store"
 	"aegis/internal/wfp"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -483,9 +482,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			if !ok {
 				return ipc.Response{OK: false, Error: "invalid emergency code"}
 			}
-			// Single-use emergency code consumed on pause
-			_ = os.Remove(recovery.RecoveryFilePath)
-			_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
+			// Reusable emergency code mode (kept intact until OpenVPN/VPN fixes are verified)
 			_ = odyMgr.UpdateState(func(s *store.PersistentState) {
 				s.NetMode = store.ModeMaintenance
 				s.PauseRemainingNs = odysseus.EmergencyPauseNs
@@ -497,7 +494,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			_ = guard.ApplyBrowserPolicies(false, false)
 			_ = guard.HardenServiceDACL(guard.ServiceCore, true)
 			_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
-			return ipc.Response{OK: true, Message: "2h maintenance pause active (emergency code consumed)"}
+			return ipc.Response{OK: true, Message: "2h maintenance pause active (emergency code preserved)"}
 
 		default:
 			return ipc.Response{OK: false, Error: "unknown command"}
