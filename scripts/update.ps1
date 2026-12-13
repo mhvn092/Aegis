@@ -50,6 +50,8 @@ foreach ($item in (Get-ChildItem $DistDir -File)) {
     }
 }
 
+& (Join-Path $InstallBin "aegis-rescue.exe") --sync-tunnels
+
 Write-Host "[3/4] Restoring auto-start/recovery and starting services..."
 sc.exe config WinDivert start= demand 2>$null | Out-Null
 foreach ($svcName in @("AegisSentinel", "AegisCore")) {
