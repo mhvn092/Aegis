@@ -159,9 +159,9 @@ func runInitInstall() {
 
 func runSyncTunnels() {
 	stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
-	st, err := stMgr.LoadState()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "LoadState failed: %v\n", err)
+	st, ok := stMgr.LoadState()
+	if !ok {
+		fmt.Fprintln(os.Stderr, "LoadState failed: state not sealed or unreadable")
 		os.Exit(1)
 	}
 	if st.NetMode != store.ModeMaintenance && st.UnsealState != store.UnsealUnsealed {
