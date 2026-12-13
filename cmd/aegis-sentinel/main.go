@@ -28,6 +28,7 @@ import (
 	"aegis/internal/store"
 	"aegis/internal/wfp"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -418,6 +419,15 @@ func (ss *sentinelService) run(ctx context.Context) {
 			})
 			return ipc.Response{OK: true, Message: fmt.Sprintf("tunnel %s queued; activates after 30m monotonic timer", filepath.Base(req.ExePath))}
 
+		case "tunnel-scan":
+			before, after := 0, 0
+			_ = odyMgr.UpdateState(func(s *store.PersistentState) {
+				before = len(s.TrustedApps)
+				s.TrustedApps = guard.DiscoverTrustedTunnels(s.TrustedApps)
+				after = len(s.TrustedApps)
+			})
+			return ipc.Response{OK: true, Message: fmt.Sprintf("trusted tunnels scanned: %d -> %d apps enrolled", before, after)}
+
 		case "enforce":
 			_ = odyMgr.Enforce()
 			ctrl.SetMode(store.ModeNormal)
@@ -482,7 +492,9 @@ func (ss *sentinelService) run(ctx context.Context) {
 			if !ok {
 				return ipc.Response{OK: false, Error: "invalid emergency code"}
 			}
-			// Reusable emergency code mode (kept intact until OpenVPN/VPN fixes are verified)
+			// Single-use emergency code consumed on pause
+			_ = os.Remove(recovery.RecoveryFilePath)
+			_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
 			_ = odyMgr.UpdateState(func(s *store.PersistentState) {
 				s.NetMode = store.ModeMaintenance
 				s.PauseRemainingNs = odysseus.EmergencyPauseNs
@@ -494,7 +506,7 @@ func (ss *sentinelService) run(ctx context.Context) {
 			_ = guard.ApplyBrowserPolicies(false, false)
 			_ = guard.HardenServiceDACL(guard.ServiceCore, true)
 			_ = guard.HardenServiceDACL(guard.ServiceSentinel, true)
-			return ipc.Response{OK: true, Message: "2h maintenance pause active (emergency code preserved)"}
+			return ipc.Response{OK: true, Message: "2h maintenance pause active (emergency code consumed)"}
 
 		default:
 			return ipc.Response{OK: false, Error: "unknown command"}

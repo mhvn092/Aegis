@@ -132,7 +132,7 @@ func main() {
 
 	case "tunnel":
 		if len(os.Args) < 3 {
-			fatalf("usage: aegis tunnel <list|add <exe>>")
+			fatalf("usage: aegis tunnel <list|scan|add <exe>>")
 		}
 		switch os.Args[2] {
 		case "list":
@@ -145,6 +145,10 @@ func main() {
 			for _, app := range resp.Status.TrustedApps {
 				fmt.Printf("- %s (%s) sha256=%s\n", app.Name, app.ExePath, app.SHA256)
 			}
+		case "scan":
+			resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "tunnel-scan"}, 10*time.Second)
+			mustOK(resp, err)
+			fmt.Println(resp.Message)
 		case "add":
 			if len(os.Args) < 4 {
 				fatalf("usage: aegis tunnel add <path-to-exe>")
@@ -299,7 +303,7 @@ func printUsage() {
   vpn-check           Audit TUN adapters, loopback proxies, and YouTube connectivity
   block <domain>      Permanently add domain to blocklist (instant, one-way)
   appeal <domain>     Appeal heuristic/sync false positive (150-char + 24h)
-  tunnel list|add     Manage Trusted Tunnel Apps (150-char + 30m for add)
+  tunnel list|scan|add  Manage Trusted Tunnel Apps (scan known VPNs, or 150-char + 30m for custom exe)
   enforce             Switch OBSERVE -> NORMAL (starts 7-day burn-in)
   arm-now             End burn-in early and arm 48h Odysseus lock
   unseal-request      Begin 48h unseal cooldown (500-char challenge)

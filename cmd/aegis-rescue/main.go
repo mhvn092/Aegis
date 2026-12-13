@@ -2,18 +2,14 @@ package main
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"aegis/internal/guard"
 	"aegis/internal/ipc"
-	"aegis/internal/lists"
 	"aegis/internal/pathfilter"
 	"aegis/internal/recovery"
 	"aegis/internal/store"
@@ -80,10 +76,12 @@ func main() {
 
 	switch chosen {
 	case "pause":
-		// Keep the emergency code reusable while testing/fixing VPN support.
+		// Prefer live Sentinel verification (which consumes the code on success).
+		// Fall back to offline state seal + code wipe only when Sentinel isn't reachable.
 		resp, err := ipc.Call(ipc.PipeControl, ipc.Request{Command: "pause-2h", Code: code}, 2*time.Second)
-		_ = recovery.SaveRecord(rec, "")
 		if err != nil || !resp.OK {
+			_ = os.Remove(recovery.RecoveryFilePath)
+			_ = registry.DeleteKey(registry.LOCAL_MACHINE, recovery.RecoveryRegPath)
 			stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
 			st, _ := stMgr.LoadState()
 			st.NetMode = store.ModeMaintenance
@@ -91,7 +89,7 @@ func main() {
 			_ = stMgr.SealState(st)
 		}
 		_ = wfp.RemoveAllAegisObjects()
-		fmt.Println("AEGIS paused for 2 hours and WFP gate filters cleared. Your emergency code was preserved (reusable mode).")
+		fmt.Println("AEGIS paused for 2 hours and WFP gate filters cleared. Re-sealing will generate a new emergency code.")
 
 	case "uninstall":
 		fmt.Println("Removing WFP filters, services, hosts entries, policies, and files...")
@@ -122,9 +120,9 @@ func runInitInstall() {
 		fmt.Fprintf(os.Stderr, "GenerateCode failed: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("\nIMPORTANT: Write down or print this Emergency Code (reusable during testing) and keep it safe:")
+	fmt.Println("\nIMPORTANT: Write down or print this SINGLE-USE Emergency Code and give it to a trusted person:")
 	fmt.Printf("\n    %s\n\n", code)
-	fmt.Println("Type it back now to confirm you saved it.")
+	fmt.Println("This code will NEVER be shown again. You must type it back now to confirm you saved it.")
 
 	rd := bufio.NewReader(os.Stdin)
 	for {
@@ -149,7 +147,7 @@ func runInitInstall() {
 	// Auto-enroll present VPN / proxy tunnel cores (§3.6)
 	stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
 	st, _ := stMgr.LoadState()
-	st.TrustedApps = discoverTrustedTunnels(st.TrustedApps)
+	st.TrustedApps = guard.DiscoverTrustedTunnels(st.TrustedApps)
 	if err := stMgr.SealState(st); err != nil {
 		fmt.Fprintf(os.Stderr, "SealState failed: %v\n", err)
 		os.Exit(1)
@@ -169,62 +167,10 @@ func runSyncTunnels() {
 		os.Exit(1)
 	}
 	before := len(st.TrustedApps)
-	st.TrustedApps = discoverTrustedTunnels(st.TrustedApps)
+	st.TrustedApps = guard.DiscoverTrustedTunnels(st.TrustedApps)
 	if err := stMgr.SealState(st); err != nil {
 		fmt.Fprintf(os.Stderr, "SealState failed: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("Trusted tunnels synced: %d -> %d apps enrolled.\n", before, len(st.TrustedApps))
-}
-
-func discoverTrustedTunnels(existing []store.TrustedApp) []store.TrustedApp {
-	seen := make(map[string]bool)
-	for _, a := range existing {
-		seen[strings.ToLower(a.ExePath)] = true
-	}
-	searchRoots := []string{
-		`C:\Program Files`,
-		`C:\Program Files (x86)`,
-	}
-	if appData := os.Getenv("LOCALAPPDATA"); appData != "" {
-		searchRoots = append(searchRoots, appData)
-	}
-	if userProf := os.Getenv("USERPROFILE"); userProf != "" {
-		searchRoots = append(searchRoots, filepath.Join(userProf, "scoop", "apps"))
-	}
-
-	want := make(map[string]bool)
-	for _, n := range lists.DefaultTrustedTunnelNames {
-		want[strings.ToLower(n)] = true
-	}
-
-	for _, root := range searchRoots {
-		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			// Cap depth at 4 levels below root for fast install
-			rel, _ := filepath.Rel(root, path)
-			if strings.Count(rel, string(os.PathSeparator)) > 4 {
-				return filepath.SkipDir
-			}
-			if want[strings.ToLower(d.Name())] {
-				low := strings.ToLower(path)
-				if !seen[low] {
-					if b, err := os.ReadFile(path); err == nil {
-						sum := sha256.Sum256(b)
-						seen[low] = true
-						existing = append(existing, store.TrustedApp{
-							Name:     d.Name(),
-							ExePath:  path,
-							SHA256:   hex.EncodeToString(sum[:]),
-							Enrolled: time.Now().UTC(),
-						})
-					}
-				}
-			}
-			return nil
-		})
-	}
-	return existing
 }
