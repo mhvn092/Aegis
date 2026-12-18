@@ -144,6 +144,37 @@ func SanitizeRedditRequest(req *http.Request) {
 	req.Header.Del("Accept-Encoding")
 }
 
+// SanitizeYandexRequest enforces Yandex Family Mode (fyandex=1) on search, images, and video
+// requests so Incognito sessions without cookies cannot view unfiltered results.
+func SanitizeYandexRequest(req *http.Request) {
+	if req == nil || (req.Method != http.MethodGet && req.Method != http.MethodHead) {
+		return
+	}
+	host := strings.ToLower(req.Host)
+	if idx := strings.IndexByte(host, ':'); idx >= 0 {
+		host = host[:idx]
+	}
+	if strings.HasPrefix(host, "mail.") || strings.HasPrefix(host, "passport.") ||
+		strings.HasPrefix(host, "id.") || strings.HasPrefix(host, "disk.") ||
+		strings.HasPrefix(host, "music.") || strings.HasPrefix(host, "maps.") {
+		return
+	}
+	lowPath := strings.ToLower(req.URL.Path)
+	isSearchPath := lowPath == "" || lowPath == "/" ||
+		strings.HasPrefix(lowPath, "/search") ||
+		strings.HasPrefix(lowPath, "/images") ||
+		strings.HasPrefix(lowPath, "/video") ||
+		strings.HasPrefix(host, "images.")
+	if !isSearchPath {
+		return
+	}
+	vals := req.URL.Query()
+	if vals.Get("fyandex") != "1" {
+		vals.Set("fyandex", "1")
+		req.URL.RawQuery = vals.Encode()
+	}
+}
+
 // IsRedditNSFWResponse checks Reddit HTML/JSON responses for authoritative NSFW markers.
 func IsRedditNSFWResponse(reqPath, contentType string, body []byte) bool {
 	ct := strings.ToLower(contentType)

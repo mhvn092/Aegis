@@ -236,12 +236,19 @@ var CoreAdultDomains = []string{
 }
 
 // MixedPlatformSuffixes are routed through the local HTTPS path filter (127.0.22.44)
-// so SFW subreddits/boards work while NSFW subforums are blocked.
+// so SFW subreddits/boards work while NSFW subforums are blocked, and Yandex Family Mode is enforced.
 var MixedPlatformSuffixes = []string{
 	"reddit.com",
 	"4chan.org",
 	"4channel.org",
 	"4cdn.org",
+	"yandex.com",
+	"yandex.ru",
+	"ya.ru",
+	"yandex.com.tr",
+	"yandex.uz",
+	"yandex.kz",
+	"yandex.by",
 }
 
 // MixedPlatformHosts are mapped to 127.0.22.44 in the hosts file when enforcing.
@@ -265,6 +272,22 @@ var MixedPlatformHosts = []string{
 	"i.4cdn.org",
 	"s.4cdn.org",
 	"is2.4chan.org",
+	"yandex.com",
+	"www.yandex.com",
+	"images.yandex.com",
+	"yandex.ru",
+	"www.yandex.ru",
+	"images.yandex.ru",
+	"ya.ru",
+	"www.ya.ru",
+	"yandex.com.tr",
+	"www.yandex.com.tr",
+	"yandex.uz",
+	"www.yandex.uz",
+	"yandex.kz",
+	"www.yandex.kz",
+	"yandex.by",
+	"www.yandex.by",
 }
 
 // PlatformDomains are adult-adjacent platforms blocked whole-domain permanently per §5.2.

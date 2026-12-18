@@ -355,6 +355,13 @@ var mixedProxyBypassTokens = []string{
 	"4chan.org", "*.4chan.org",
 	"4channel.org", "*.4channel.org",
 	"4cdn.org", "*.4cdn.org",
+	"yandex.com", "*.yandex.com",
+	"yandex.ru", "*.yandex.ru",
+	"ya.ru", "*.ya.ru",
+	"yandex.com.tr", "*.yandex.com.tr",
+	"yandex.uz", "*.yandex.uz",
+	"yandex.kz", "*.yandex.kz",
+	"yandex.by", "*.yandex.by",
 }
 
 // SyncProxyBypassForMixedPlatforms adds/removes Reddit & 4chan from active user ProxyOverride

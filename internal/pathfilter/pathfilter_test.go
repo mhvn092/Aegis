@@ -335,3 +335,35 @@ func TestDialContextRefusesSelfDial(t *testing.T) {
 		t.Fatal("expected DialContext to refuse self-dial to 127.0.22.44:443")
 	}
 }
+
+func TestSanitizeYandexRequest(t *testing.T) {
+	cases := []struct {
+		url     string
+		host    string
+		method  string
+		wantFy  string
+		wantHas bool
+	}{
+		{"https://yandex.com/images/search?text=cats", "yandex.com", http.MethodGet, "1", true},
+		{"https://yandex.com/images/search?text=cats&fyandex=0", "yandex.com", http.MethodGet, "1", true},
+		{"https://yandex.ru/search/?text=news", "www.yandex.ru", http.MethodGet, "1", true},
+		{"https://images.yandex.com/api/v1?q=test", "images.yandex.com", http.MethodGet, "1", true},
+		{"https://mail.yandex.com/u2709/inbox", "mail.yandex.com", http.MethodGet, "", false},
+		{"https://yandex.com/images/search?text=cats", "yandex.com", http.MethodPost, "", false},
+	}
+	for _, tc := range cases {
+		req, err := http.NewRequest(tc.method, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		SanitizeYandexRequest(req)
+		vals := req.URL.Query()
+		if tc.wantHas && vals.Get("fyandex") != tc.wantFy {
+			t.Fatalf("%s (%s): expected fyandex=%q, got %q (raw=%s)", tc.url, tc.method, tc.wantFy, vals.Get("fyandex"), req.URL.RawQuery)
+		}
+		if !tc.wantHas && vals.Has("fyandex") {
+			t.Fatalf("%s (%s): did not expect fyandex param, got %q", tc.url, tc.method, req.URL.RawQuery)
+		}
+	}
+}

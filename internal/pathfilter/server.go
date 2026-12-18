@@ -149,6 +149,8 @@ func NewServer(ca *CA, isMixed func(string) bool, onEvent EventFunc) *Server {
 			pr.Out.Header.Set("X-Aegis-Hop", "1")
 			if isRedditHost(host) {
 				SanitizeRedditRequest(pr.Out)
+			} else if isYandexHost(host) {
+				SanitizeYandexRequest(pr.Out)
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -323,6 +325,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.emit(host, r.URL.Path, false, "sfw reddit path")
+	} else if isYandexHost(host) {
+		s.emit(host, r.URL.Path, false, "yandex family mode enforced")
 	}
 
 	s.proxy.ServeHTTP(w, r)
@@ -344,6 +348,16 @@ func is4chanHost(host string) bool {
 func isRedditHost(host string) bool {
 	h := strings.ToLower(host)
 	return h == "reddit.com" || strings.HasSuffix(h, ".reddit.com")
+}
+
+func isYandexHost(host string) bool {
+	h := strings.ToLower(host)
+	for _, sfx := range []string{"yandex.com", "yandex.ru", "ya.ru", "yandex.com.tr", "yandex.uz", "yandex.kz", "yandex.by"} {
+		if h == sfx || strings.HasSuffix(h, "."+sfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripPort(h string) string {

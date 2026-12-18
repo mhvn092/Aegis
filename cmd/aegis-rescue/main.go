@@ -115,6 +115,12 @@ func main() {
 
 func runInitInstall() {
 	fmt.Println("=== Project AEGIS Install Initialization ===")
+	stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
+	st, ok := stMgr.LoadState()
+	if ok && st.NetMode != store.ModeObserve && st.UnsealState != store.UnsealUnsealed {
+		fmt.Fprintln(os.Stderr, "Refused: --init-install is only allowed during initial OBSERVE setup or while UNSEALED.")
+		os.Exit(1)
+	}
 	code, err := recovery.GenerateCode()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "GenerateCode failed: %v\n", err)
@@ -145,8 +151,6 @@ func runInitInstall() {
 	}
 
 	// Auto-enroll present VPN / proxy tunnel cores (§3.6)
-	stMgr := store.NewManager(store.NewWindowsBackend(""), nil)
-	st, _ := stMgr.LoadState()
 	st.TrustedApps = guard.DiscoverTrustedTunnels(st.TrustedApps)
 	if err := stMgr.SealState(st); err != nil {
 		fmt.Fprintf(os.Stderr, "SealState failed: %v\n", err)
